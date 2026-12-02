@@ -299,6 +299,7 @@ function AppContent() {
       return (
         <StudentDashboard
           profile={{ ...profile, classId: profile.classId || 'SS2' }}
+          getApiToken={getApiToken}
           onSignOut={handleSignOut}
           onSwitchToAdmin={() => setAdminWorkspaceMode('admin')}
         />
@@ -327,7 +328,7 @@ function AppContent() {
     );
   }
 
-  return <StudentDashboard profile={profile} onSignOut={handleSignOut} />;
+  return <StudentDashboard profile={profile} getApiToken={getApiToken} onSignOut={handleSignOut} />;
 }
 
 export default function App() {

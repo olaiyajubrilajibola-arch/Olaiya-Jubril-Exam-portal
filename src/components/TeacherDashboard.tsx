@@ -8,17 +8,20 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
 import {
   Activity,
   AlertCircle,
+  BookOpen,
   BookOpenCheck,
   CheckCircle2,
   ClipboardCheck,
   Download,
   FileSpreadsheet,
+  FileText,
   FileUp,
   Lock,
   LogOut,
@@ -31,6 +34,7 @@ import {
   Trash2,
   Upload,
   UserPlus,
+  X,
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
@@ -103,6 +107,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [instructions, setInstructions] = useState(
     'Answer all questions carefully. The CBT examination carries 70 marks and will be recorded automatically upon submission.'
   );
+  const [passageTitle, setPassageTitle] = useState('');
+  const [comprehensionPassage, setComprehensionPassage] = useState('');
+  const [passageFileName, setPassageFileName] = useState<string | null>(null);
+  const [extractingPassage, setExtractingPassage] = useState(false);
+  const [autoGradeEnabled, setAutoGradeEnabled] = useState(true);
   const [rawQuestionText, setRawQuestionText] = useState('');
   const [uploadedFile, setUploadedFile] = useState<{
     name: string;
@@ -115,6 +124,15 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [convertNotice, setConvertNotice] = useState<string | null>(null);
   const [draftQuestions, setDraftQuestions] = useState<DraftQuestion[]>([]);
   const [savingExam, setSavingExam] = useState(false);
+
+  // --- Existing Exam Passage & Auto-Grading Modal State ---
+  const [editingExamMeta, setEditingExamMeta] = useState<Exam | null>(null);
+  const [modalPassageTitle, setModalPassageTitle] = useState('');
+  const [modalPassageText, setModalPassageText] = useState('');
+  const [modalAutoGrade, setModalAutoGrade] = useState(true);
+  const [modalExtractingPassage, setModalExtractingPassage] = useState(false);
+  const [modalSavingMeta, setModalSavingMeta] = useState(false);
+  const [modalMetaError, setModalMetaError] = useState<string | null>(null);
 
   // --- Broadsheet & Test Score State ---
   const [bsClassId, setBsClassId] = useState(classList[4]?.code || 'SS2');
@@ -254,6 +272,124 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     }
   };
 
+  const handlePassageFileUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    target: 'builder' | 'modal'
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (target === 'builder') {
+      setConvertError(null);
+      setConvertNotice(null);
+    } else {
+      setModalMetaError(null);
+    }
+
+    const ext = file.name.toLowerCase();
+    if (ext.endsWith('.txt') || ext.endsWith('.md')) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const text = String(reader.result || '').trim().slice(0, 30000);
+        if (target === 'builder') {
+          setComprehensionPassage(text);
+          setPassageFileName(file.name);
+          setConvertNotice(`Loaded comprehension passage from ${file.name} (${text.length} characters).`);
+        } else {
+          setModalPassageText(text);
+        }
+      };
+      reader.readAsText(file);
+      return;
+    }
+
+    if (
+      file.type === 'application/pdf' ||
+      file.type === 'image/png' ||
+      file.type === 'image/jpeg' ||
+      file.type === 'image/webp'
+    ) {
+      if (file.size > 8 * 1024 * 1024) {
+        const msg = 'Uploaded passage PDF/image must be under 8 MB.';
+        if (target === 'builder') setConvertError(msg);
+        else setModalMetaError(msg);
+        return;
+      }
+
+      if (target === 'builder') setExtractingPassage(true);
+      else setModalExtractingPassage(true);
+
+      try {
+        const base64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const resultStr = String(reader.result || '');
+            resolve(resultStr.includes(',') ? resultStr.split(',')[1] : resultStr);
+          };
+          reader.onerror = () => reject(new Error('Could not read passage file.'));
+          reader.readAsDataURL(file);
+        });
+
+        const idToken = await getApiToken();
+        if (!idToken) {
+          throw new Error('Session expired. Please sign in again.');
+        }
+
+        const res = await fetch('/api/extract-passage', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            fileBase64: base64,
+            mimeType: file.type,
+            subject: target === 'builder' ? examSubject : editingExamMeta?.subject || 'English Language',
+          }),
+        });
+
+        const data = (await res.json()) as {
+          passageTitle?: string;
+          comprehensionPassage?: string;
+          error?: string;
+        };
+
+        if (!res.ok || !data.comprehensionPassage) {
+          throw new Error(data.error || 'Could not extract readable text from that passage file.');
+        }
+
+        if (target === 'builder') {
+          setComprehensionPassage(data.comprehensionPassage);
+          if (data.passageTitle && !passageTitle.trim()) {
+            setPassageTitle(data.passageTitle);
+          }
+          setPassageFileName(file.name);
+          setConvertNotice(
+            `Extracted readable comprehension passage from ${file.name} (${data.comprehensionPassage.length} characters). Students will see this passage while answering.`
+          );
+        } else {
+          setModalPassageText(data.comprehensionPassage);
+          if (data.passageTitle && !modalPassageTitle.trim()) {
+            setModalPassageTitle(data.passageTitle);
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Passage extraction failed.';
+        if (target === 'builder') setConvertError(msg);
+        else setModalMetaError(msg);
+      } finally {
+        if (target === 'builder') setExtractingPassage(false);
+        else setModalExtractingPassage(false);
+      }
+      return;
+    }
+
+    const unsupported = 'Please upload a TXT, MD, PDF, PNG, JPEG, or WebP file for the comprehension passage.';
+    if (target === 'builder') setConvertError(unsupported);
+    else setModalMetaError(unsupported);
+  };
+
   const handleConvertQuestions = async () => {
     if (!rawQuestionText.trim() && !uploadedFile?.base64) {
       setConvertError('Paste exam questions or upload a question file first.');
@@ -291,6 +427,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       const data = (await response.json()) as {
         questions?: DraftQuestion[];
+        passageTitle?: string;
+        comprehensionPassage?: string;
         method?: string;
         error?: string;
       };
@@ -301,9 +439,19 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         return;
       }
 
+      const detectedPassage = (data.comprehensionPassage || '').trim();
+      let passageMsg = '';
+      if (detectedPassage && !comprehensionPassage.trim()) {
+        setComprehensionPassage(detectedPassage);
+        if (data.passageTitle && !passageTitle.trim()) {
+          setPassageTitle(data.passageTitle);
+        }
+        passageMsg = ' A comprehension passage was also detected and loaded into the Passage box.';
+      }
+
       setDraftQuestions(data.questions);
       setConvertNotice(
-        `Converted ${data.questions.length} questions into CBT format. Review, adjust answer keys if needed, and publish.`
+        `Converted ${data.questions.length} questions into CBT format.${passageMsg} Review, adjust answer keys if needed, and publish.`
       );
     } catch (err) {
       setConvertError(err instanceof Error ? err.message : 'Network error during conversion.');
@@ -348,6 +496,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       const examId = sanitizeId(`exam_${examClassId}_${examSubject}_${Date.now()}`);
       const examRef = doc(db, 'exams', examId);
 
+      const cleanPassage = comprehensionPassage.trim().slice(0, 30000);
+      const cleanPassageTitle = passageTitle.trim().slice(0, 160);
+
       const batch = writeBatch(db);
       batch.set(examRef, {
         title: examTitle.trim().slice(0, 160),
@@ -355,6 +506,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         classId: examClassId,
         term: examTerm.trim().slice(0, 60) || 'First Term 2026',
         instructions: instructions.trim().slice(0, 1000),
+        passageTitle: cleanPassageTitle,
+        comprehensionPassage: cleanPassage,
+        autoGrade: autoGradeEnabled,
         durationMinutes: Math.max(5, Math.min(240, Number(durationMinutes) || 40)),
         totalMarks: 70,
         questionCount: draftQuestions.length,
@@ -392,6 +546,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       await batch.commit();
 
       setExamTitle('');
+      setPassageTitle('');
+      setComprehensionPassage('');
+      setPassageFileName(null);
+      setAutoGradeEnabled(true);
       setRawQuestionText('');
       setUploadedFile(null);
       setDraftQuestions([]);
@@ -401,6 +559,33 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       handleFirestoreError(err, OperationType.WRITE, 'exams');
     } finally {
       setSavingExam(false);
+    }
+  };
+
+  const handleOpenExamMetaModal = (exam: Exam) => {
+    setEditingExamMeta(exam);
+    setModalPassageTitle(exam.passageTitle || '');
+    setModalPassageText(exam.comprehensionPassage || '');
+    setModalAutoGrade(exam.autoGrade !== false);
+    setModalMetaError(null);
+  };
+
+  const handleSaveExamMeta = async () => {
+    if (!editingExamMeta) return;
+    setModalSavingMeta(true);
+    setModalMetaError(null);
+    try {
+      await updateDoc(doc(db, 'exams', editingExamMeta.id), {
+        passageTitle: modalPassageTitle.trim().slice(0, 160),
+        comprehensionPassage: modalPassageText.trim().slice(0, 30000),
+        autoGrade: modalAutoGrade,
+        updatedAt: serverTimestamp(),
+      });
+      setEditingExamMeta(null);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `exams/${editingExamMeta.id}`);
+    } finally {
+      setModalSavingMeta(false);
     }
   };
 
@@ -950,6 +1135,20 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                               <p className="text-xs text-slate-500 mt-0.5">
                                 {exam.subject} · {exam.term} · Created {formatTimestamp(exam.createdAt)}
                               </p>
+                              <div className="flex flex-wrap items-center gap-3 mt-1 text-xs">
+                                {exam.comprehensionPassage?.trim() ? (
+                                  <span className="inline-flex items-center gap-1 text-blue-700 font-medium">
+                                    <BookOpen className="w-3.5 h-3.5" />
+                                    Passage Attached ({exam.comprehensionPassage.trim().length} chars)
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400">No passage attached</span>
+                                )}
+                                <span className="text-slate-300" aria-hidden="true">·</span>
+                                <span className={exam.autoGrade !== false ? 'text-emerald-700 font-medium' : 'text-slate-500'}>
+                                  {exam.autoGrade !== false ? 'Auto-Grading ON' : 'Exact Key Only'}
+                                </span>
+                              </div>
                             </td>
                             <td className="py-4 px-4 font-mono text-xs text-slate-700">
                               {exam.classId}
@@ -997,6 +1196,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                                     Close
                                   </button>
                                 )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenExamMetaModal(exam)}
+                                  className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg whitespace-nowrap shrink-0"
+                                >
+                                  Passage & Grading
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -1223,6 +1429,109 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                     />
                   </div>
                 </div>
+
+                {/* Auto-Grading Setting */}
+                <div className="pt-4 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div>
+                    <p className="text-sm font-semibold text-slate-900">
+                      Automatic CBT Grading (Auto-Grading)
+                    </p>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Automatically grades Objective and Comprehension / Fill-in-the-Gap responses upon submission (including AI semantic evaluation for phrased answers) and records scores out of 70 to class broadsheets.
+                    </p>
+                  </div>
+                  <label className="inline-flex items-center gap-3 cursor-pointer shrink-0 select-none">
+                    <input
+                      type="checkbox"
+                      checked={autoGradeEnabled}
+                      onChange={(e) => setAutoGradeEnabled(e.target.checked)}
+                      className="w-4 h-4 rounded text-blue-700 border-slate-300 focus:ring-blue-600"
+                    />
+                    <span className="text-xs font-semibold text-slate-800">
+                      {autoGradeEnabled ? 'Auto-Grading Enabled' : 'Exact Key Only'}
+                    </span>
+                  </label>
+                </div>
+              </section>
+
+              {/* Comprehension Passage Upload & Editor */}
+              <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-slate-900">
+                      02. Comprehension / Reading Passage (Optional)
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Upload a passage document (TXT, MD, PDF, PNG, JPEG) or paste text below so students can read the passage directly beside their exam questions.
+                    </p>
+                  </div>
+                  {comprehensionPassage.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPassageTitle('');
+                        setComprehensionPassage('');
+                        setPassageFileName(null);
+                      }}
+                      className="px-3 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-lg whitespace-nowrap shrink-0"
+                    >
+                      Clear Passage
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                  <div className="lg:col-span-4 border-2 border-dashed border-slate-300 rounded-xl p-5 flex flex-col items-center justify-center text-center bg-slate-50/70">
+                    <BookOpen className="w-7 h-7 text-blue-700 mb-2" />
+                    <p className="text-sm font-semibold text-slate-900">
+                      Upload Comprehension Passage
+                    </p>
+                    <p className="text-xs text-slate-500 mt-1 mb-4">
+                      TXT, MD, PDF, PNG, JPEG, or WebP
+                    </p>
+                    <label className="cursor-pointer px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap">
+                      {extractingPassage ? 'Reading Passage...' : 'Choose Passage File'}
+                      <input
+                        type="file"
+                        disabled={extractingPassage}
+                        accept=".txt,.md,.pdf,.png,.jpg,.jpeg,.webp"
+                        onChange={(e) => void handlePassageFileUpload(e, 'builder')}
+                        className="hidden"
+                      />
+                    </label>
+                    {passageFileName && (
+                      <p className="mt-3 text-xs font-medium text-emerald-700 truncate max-w-full">
+                        Loaded: {passageFileName}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="lg:col-span-8 space-y-3">
+                    <input
+                      type="text"
+                      value={passageTitle}
+                      onChange={(e) => setPassageTitle(e.target.value)}
+                      placeholder="Optional Passage Heading (e.g., Passage A — The Village Harvest)"
+                      maxLength={160}
+                      className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                    <textarea
+                      rows={6}
+                      value={comprehensionPassage}
+                      onChange={(e) => setComprehensionPassage(e.target.value.slice(0, 30000))}
+                      placeholder="Paste or upload the comprehension passage here. Students will see this reading passage cleanly inside their CBT exam screen..."
+                      className="w-full px-4 py-3 text-sm leading-relaxed border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                    <div className="flex items-center justify-between text-xs text-slate-500 tabular-nums">
+                      <span>
+                        {comprehensionPassage.trim()
+                          ? 'Students will see this passage in a side-by-side reading panel during the exam.'
+                          : 'Leave empty if this examination does not use a reading passage.'}
+                      </span>
+                      <span>{comprehensionPassage.length.toLocaleString()} / 30,000 chars</span>
+                    </div>
+                  </div>
+                </div>
               </section>
 
               {/* Source Upload & Text Paste */}
@@ -1230,7 +1539,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div>
                     <h2 className="font-display text-base font-semibold text-slate-900">
-                      02. Upload Question Document or Paste Text
+                      03. Upload Question Document or Paste Text
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
                       Supports Objective (OBJ) and Fill-in-the-Gap questions from TXT, CSV, JSON, PDF, PNG, or JPEG files.
@@ -1350,13 +1659,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 </div>
               </section>
 
-              {/* Stage 3: Converted Questions Editor */}
+              {/* Stage 4: Converted Questions Editor */}
               {draftQuestions.length > 0 && (
                 <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
                   <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-4">
                     <div>
                       <h2 className="font-display text-base font-semibold text-slate-900">
-                        03. Converted CBT Question Bank ({draftQuestions.length} Questions)
+                        04. Converted CBT Question Bank ({draftQuestions.length} Questions)
                       </h2>
                       <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
                         Each question is worth {(70 / draftQuestions.length).toFixed(2)} marks toward the 70-mark CBT Exam.
@@ -1776,6 +2085,117 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           )}
         </main>
       </div>
+
+      {/* Edit Passage & Auto-Grading Modal for Existing Exams */}
+      {editingExamMeta && (
+        <div className="fixed inset-0 bg-slate-950/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full p-6 space-y-5 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-4">
+              <div>
+                <h3 className="font-display text-lg font-bold text-slate-900">
+                  Comprehension Passage & Auto-Grading
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {editingExamMeta.title} · {editingExamMeta.classId} · {editingExamMeta.subject}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingExamMeta(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {modalMetaError && (
+              <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{modalMetaError}</span>
+              </div>
+            )}
+
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-lg bg-slate-50 border border-slate-200">
+                <div>
+                  <p className="text-xs font-semibold text-slate-900">
+                    Automatic CBT Grading (Auto-Grading)
+                  </p>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Enables instant OBJ + AI semantic grading for fill-in-the-gap & comprehension answers.
+                  </p>
+                </div>
+                <label className="inline-flex items-center gap-2 cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={modalAutoGrade}
+                    onChange={(e) => setModalAutoGrade(e.target.checked)}
+                    className="w-4 h-4 rounded text-blue-700 border-slate-300"
+                  />
+                  <span className="text-xs font-semibold text-slate-800">
+                    {modalAutoGrade ? 'Enabled' : 'Exact Key Only'}
+                  </span>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <label className="text-xs font-semibold text-slate-700">
+                  Comprehension Passage Content
+                </label>
+                <label className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg whitespace-nowrap">
+                  <FileText className="w-3.5 h-3.5" />
+                  {modalExtractingPassage ? 'Extracting Text...' : 'Upload Passage File (PDF / Image / TXT)'}
+                  <input
+                    type="file"
+                    disabled={modalExtractingPassage}
+                    accept=".txt,.md,.pdf,.png,.jpg,.jpeg,.webp"
+                    onChange={(e) => void handlePassageFileUpload(e, 'modal')}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+
+              <input
+                type="text"
+                value={modalPassageTitle}
+                onChange={(e) => setModalPassageTitle(e.target.value)}
+                placeholder="Passage Title (optional)"
+                maxLength={160}
+                className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+
+              <textarea
+                rows={9}
+                value={modalPassageText}
+                onChange={(e) => setModalPassageText(e.target.value.slice(0, 30000))}
+                placeholder="Paste or upload the comprehension passage for students to read during this CBT exam..."
+                className="w-full px-4 py-3 text-sm leading-relaxed border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={modalSavingMeta}
+                onClick={() => setEditingExamMeta(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={modalSavingMeta || modalExtractingPassage}
+                onClick={handleSaveExamMeta}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg"
+              >
+                <Save className="w-3.5 h-3.5" />
+                {modalSavingMeta ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -277,6 +277,20 @@
           "type": "string",
           "maxLength": 1000
         },
+        "passageTitle": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Optional heading for the exam comprehension passage."
+        },
+        "comprehensionPassage": {
+          "type": "string",
+          "maxLength": 30000,
+          "description": "Optional uploaded or pasted comprehension passage displayed to students during the exam."
+        },
+        "autoGrade": {
+          "type": "boolean",
+          "description": "Whether automatic CBT & semantic AI grading runs on submission."
+        },
         "durationMinutes": {
           "type": "number"
         },
@@ -448,6 +462,23 @@
           "type": "string",
           "enum": ["manual", "time_expired", "closed_by_teacher"],
           "description": "Reason the exam attempt was finalized."
+        },
+        "gradedByAi": {
+          "type": "boolean",
+          "description": "True if AI semantic auto-grading evaluated open or fill-in-the-gap responses."
+        },
+        "aiFeedback": {
+          "type": "string",
+          "maxLength": 800,
+          "description": "Optional auto-grading summary feedback."
+        },
+        "itemPoints": {
+          "type": "array",
+          "description": "Per-question points awarded (1, 0.5, or 0)."
+        },
+        "itemFeedbacks": {
+          "type": "array",
+          "description": "Per-question grading feedback strings."
         },
         "status": {
           "type": "string",

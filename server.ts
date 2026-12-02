@@ -265,6 +265,33 @@ async function verifyTeacherOrAdminCaller(
   return null;
 }
 
+async function verifyAnySessionCaller(
+  authHeader: string | undefined
+): Promise<{ uid: string; role: 'student' | 'teacher' | 'admin'; displayName: string } | null> {
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!token) return null;
+
+  const adminSession = verifyAdminSessionToken(token);
+  if (adminSession) {
+    return { uid: adminSession.uid, role: 'admin', displayName: adminSession.displayName };
+  }
+
+  const nameSession = verifyNameSessionToken(token);
+  if (nameSession) {
+    return { uid: nameSession.uid, role: nameSession.role, displayName: nameSession.displayName };
+  }
+
+  return null;
+}
+
+function normalizeGapAnswerServer(val: string): string {
+  return val
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .replace(/^[.,;:!?"']+|[.,;:!?"']+$/g, '');
+}
+
 interface ParsedQuestion {
   questionType: 'obj' | 'fill_in_gap';
   prompt: string;
@@ -729,6 +756,8 @@ async function startServer() {
       if (structured && structured.length > 0) {
         res.json({
           questions: structured.slice(0, 200),
+          passageTitle: '',
+          comprehensionPassage: '',
           method: 'structured',
         });
         return;
@@ -761,13 +790,14 @@ async function startServer() {
           : 'Auto-detect each question format accurately: if a question has A/B/C/D options, output questionType: "obj" with 4 options, correctIndex (0-3), and acceptedAnswers: []. If a question is a fill-in-the-gap, short-answer, or blank-completion question without options (or marked with blanks like ____), output questionType: "fill_in_gap" with options: [], correctIndex: -1, and acceptedAnswers (list of 1-4 concise acceptable answers).';
 
       const systemInstruction =
-        'You are an academic exam parser. Extract every question from the provided teacher document into clean structured CBT items supporting Objective (OBJ) and Fill-in-the-Gap formats. ' +
+        'You are an academic exam parser. Extract any shared comprehension or reading passage AND every question from the provided teacher document into clean structured CBT JSON supporting Objective (OBJ) and Fill-in-the-Gap formats. ' +
+        'If the source includes a reading passage, comprehension text, story, or poem before or alongside the questions, copy its complete, verbatim readable text (preserving paragraph breaks) into comprehensionPassage and a short heading into passageTitle; otherwise set both to "". ' +
         modeInstruction +
-        ' Each item MUST include: questionType ("obj" or "fill_in_gap"), prompt (clean question text without leading numbers like "1."), options (4 clean choice strings for "obj", or [] for "fill_in_gap"), ' +
+        ' Each question item MUST include: questionType ("obj" or "fill_in_gap"), prompt (clean question text without leading numbers like "1."), options (4 clean choice strings for "obj", or [] for "fill_in_gap"), ' +
         'correctIndex (0-3 for "obj", or -1 for "fill_in_gap"), acceptedAnswers (1-4 valid answer strings for "fill_in_gap", or [] for "obj"), and explanation (1 concise sentence). ' +
         'Do not invent unrelated questions; faithfully extract all questions present in the input.';
 
-      const userPrompt = `Subject: ${subject}${classId ? ` | Class: ${classId}` : ''} | Requested Mode: ${questionMode}\nConvert the uploaded exam material into structured CBT questions.`;
+      const userPrompt = `Subject: ${subject}${classId ? ` | Class: ${classId}` : ''} | Requested Mode: ${questionMode}\nExtract any comprehension passage and convert the uploaded exam material into structured CBT questions.`;
 
       const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
       if (fileBase64) {
@@ -793,52 +823,87 @@ async function startServer() {
           systemInstruction,
           responseMimeType: 'application/json',
           responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                questionType: {
-                  type: Type.STRING,
-                  description: 'Either "obj" for multiple-choice or "fill_in_gap" for fill-in-the-gap.',
-                },
-                prompt: {
-                  type: Type.STRING,
-                  description: 'Clean question text without leading question numbers.',
-                },
-                options: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: '4 answer choices for "obj", or empty array [] for "fill_in_gap".',
-                },
-                correctIndex: {
-                  type: Type.INTEGER,
-                  description: '0-based index (0-3) for "obj", or -1 for "fill_in_gap".',
-                },
-                acceptedAnswers: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: 'Accepted short-text answers for "fill_in_gap", or [] for "obj".',
-                },
-                explanation: {
-                  type: Type.STRING,
-                  description: 'Brief explanation for why the answer is correct.',
+            type: Type.OBJECT,
+            properties: {
+              passageTitle: {
+                type: Type.STRING,
+                description: 'Title or heading of the comprehension passage if present, otherwise empty string.',
+              },
+              comprehensionPassage: {
+                type: Type.STRING,
+                description: 'Complete verbatim reading/comprehension passage text with paragraph breaks preserved, or empty string if none.',
+              },
+              questions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    questionType: {
+                      type: Type.STRING,
+                      description: 'Either "obj" for multiple-choice or "fill_in_gap" for fill-in-the-gap.',
+                    },
+                    prompt: {
+                      type: Type.STRING,
+                      description: 'Clean question text without leading question numbers.',
+                    },
+                    options: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                      description: '4 answer choices for "obj", or empty array [] for "fill_in_gap".',
+                    },
+                    correctIndex: {
+                      type: Type.INTEGER,
+                      description: '0-based index (0-3) for "obj", or -1 for "fill_in_gap".',
+                    },
+                    acceptedAnswers: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                      description: 'Accepted short-text answers for "fill_in_gap", or [] for "obj".',
+                    },
+                    explanation: {
+                      type: Type.STRING,
+                      description: 'Brief explanation for why the answer is correct.',
+                    },
+                  },
+                  required: ['questionType', 'prompt', 'options', 'correctIndex', 'acceptedAnswers', 'explanation'],
                 },
               },
-              required: ['questionType', 'prompt', 'options', 'correctIndex', 'acceptedAnswers', 'explanation'],
             },
+            required: ['passageTitle', 'comprehensionPassage', 'questions'],
           },
         },
       });
 
-      const jsonText = (response.text ?? '[]').trim();
-      const rawQuestions = JSON.parse(jsonText) as Array<{
-        questionType?: string;
-        prompt?: string;
-        options?: string[];
-        correctIndex?: number;
-        acceptedAnswers?: string[];
-        explanation?: string;
-      }>;
+      const jsonText = (response.text ?? '{}').trim();
+      const parsedObj = JSON.parse(jsonText) as
+        | {
+            passageTitle?: string;
+            comprehensionPassage?: string;
+            questions?: Array<{
+              questionType?: string;
+              prompt?: string;
+              options?: string[];
+              correctIndex?: number;
+              acceptedAnswers?: string[];
+              explanation?: string;
+            }>;
+          }
+        | Array<{
+            questionType?: string;
+            prompt?: string;
+            options?: string[];
+            correctIndex?: number;
+            acceptedAnswers?: string[];
+            explanation?: string;
+          }>;
+
+      const rawQuestions = Array.isArray(parsedObj) ? parsedObj : parsedObj.questions || [];
+      const passageTitle = Array.isArray(parsedObj)
+        ? ''
+        : String(parsedObj.passageTitle ?? '').trim().slice(0, 160);
+      const comprehensionPassage = Array.isArray(parsedObj)
+        ? ''
+        : String(parsedObj.comprehensionPassage ?? '').trim().slice(0, 30000);
 
       const sanitized: ParsedQuestion[] = (Array.isArray(rawQuestions) ? rawQuestions : [])
         .map((q): ParsedQuestion | null => {
@@ -903,12 +968,391 @@ async function startServer() {
         return;
       }
 
-      res.json({ questions: sanitized, method: 'ai' });
+      res.json({
+        questions: sanitized,
+        passageTitle,
+        comprehensionPassage,
+        method: 'ai',
+      });
     } catch (err) {
       console.error('Gemini conversion error:', err);
       const message = err instanceof Error ? err.message : 'Question conversion failed';
       res.status(502).json({ error: `Question extraction failed: ${message}` });
     }
+  });
+
+  app.post('/api/extract-passage', async (req, res) => {
+    const caller = await verifyTeacherOrAdminCaller(req.headers.authorization);
+    if (!caller) {
+      res.status(401).json({ error: 'Teacher or Administrator session required.' });
+      return;
+    }
+
+    const body = req.body as {
+      text?: unknown;
+      fileBase64?: unknown;
+      mimeType?: unknown;
+      subject?: unknown;
+    };
+
+    const text = typeof body.text === 'string' ? body.text.trim() : '';
+    const fileBase64 = typeof body.fileBase64 === 'string' ? body.fileBase64 : '';
+    const mimeType = typeof body.mimeType === 'string' ? body.mimeType : '';
+    const subject = typeof body.subject === 'string' ? body.subject.trim() : 'English Language';
+
+    if (!text && !fileBase64) {
+      res.status(400).json({ error: 'Provide passage text or upload a passage file (PDF, image, TXT, or MD).' });
+      return;
+    }
+
+    if (text && !fileBase64) {
+      res.json({
+        passageTitle: '',
+        comprehensionPassage: text.slice(0, 30000),
+        method: 'direct',
+      });
+      return;
+    }
+
+    if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+      res.status(400).json({ error: 'Unsupported passage file type. Upload a PDF, PNG, JPEG, WebP, TXT, or MD file.' });
+      return;
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured on the server to read PDF/image passages. Paste the passage text or upload a TXT/MD file instead.',
+      });
+      return;
+    }
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: fileBase64,
+              },
+            },
+            {
+              text: `Subject: ${subject}\nTranscribe the full reading/comprehension passage from this uploaded document verbatim so students can read it clearly during their CBT exam. Preserve all paragraphs cleanly and extract a short passage title if present. Omit exam question lists if any appear below the passage.`,
+            },
+          ],
+        },
+        config: {
+          systemInstruction:
+            'You are an accurate academic transcription assistant. Extract the complete reading comprehension passage verbatim with clean paragraph spacing. Do not summarize or alter wording.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              passageTitle: {
+                type: Type.STRING,
+                description: 'Title or heading of the passage, or empty string if none.',
+              },
+              comprehensionPassage: {
+                type: Type.STRING,
+                description: 'Complete verbatim text of the comprehension passage with paragraph breaks.',
+              },
+            },
+            required: ['passageTitle', 'comprehensionPassage'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        passageTitle?: string;
+        comprehensionPassage?: string;
+      };
+      const extractedText = String(parsed.comprehensionPassage ?? '').trim().slice(0, 30000);
+      if (!extractedText) {
+        res.status(422).json({ error: 'No readable comprehension passage text was found in that file.' });
+        return;
+      }
+
+      res.json({
+        passageTitle: String(parsed.passageTitle ?? '').trim().slice(0, 160),
+        comprehensionPassage: extractedText,
+        method: 'ai',
+      });
+    } catch (err) {
+      console.error('Gemini passage extraction error:', err);
+      const message = err instanceof Error ? err.message : 'Passage extraction failed';
+      res.status(502).json({ error: `Passage extraction failed: ${message}` });
+    }
+  });
+
+  app.post('/api/auto-grade-cbt', async (req, res) => {
+    const caller = await verifyAnySessionCaller(req.headers.authorization);
+    if (!caller) {
+      res.status(401).json({ error: 'Valid portal session required for auto-grading.' });
+      return;
+    }
+
+    const body = req.body as {
+      subject?: unknown;
+      classId?: unknown;
+      studentName?: unknown;
+      comprehensionPassage?: unknown;
+      allowAiSemantic?: unknown;
+      items?: unknown;
+    };
+
+    const subject = typeof body.subject === 'string' ? body.subject.trim() : 'General';
+    const classId = typeof body.classId === 'string' ? body.classId.trim() : '';
+    const studentName = typeof body.studentName === 'string' ? body.studentName.trim() : caller.displayName;
+    const comprehensionPassage =
+      typeof body.comprehensionPassage === 'string' ? body.comprehensionPassage.trim().slice(0, 20000) : '';
+    const allowAiSemantic = body.allowAiSemantic !== false;
+
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    if (rawItems.length === 0) {
+      res.status(400).json({ error: 'No exam questions provided for auto-grading.' });
+      return;
+    }
+
+    interface AutoGradeInputItem {
+      index: number;
+      questionType: 'obj' | 'fill_in_gap';
+      prompt: string;
+      options: string[];
+      correctIndex: number;
+      acceptedAnswers: string[];
+      studentAnswer: string;
+    }
+
+    const normalizedItems: AutoGradeInputItem[] = rawItems.slice(0, 200).map((raw, idx) => {
+      const rec = raw as Record<string, unknown>;
+      const qType = rec.questionType === 'fill_in_gap' ? 'fill_in_gap' : 'obj';
+      const opts = Array.isArray(rec.options) ? rec.options.map((o) => String(o ?? '')) : [];
+      const acc = Array.isArray(rec.acceptedAnswers)
+        ? rec.acceptedAnswers.map((a) => String(a ?? '')).filter(Boolean)
+        : [];
+      return {
+        index: typeof rec.index === 'number' ? rec.index : idx,
+        questionType: qType,
+        prompt: String(rec.prompt ?? '').slice(0, 1500),
+        options: opts.slice(0, 4),
+        correctIndex: typeof rec.correctIndex === 'number' ? rec.correctIndex : -1,
+        acceptedAnswers: acc.slice(0, 10),
+        studentAnswer: String(rec.studentAnswer ?? '').slice(0, 500),
+      };
+    });
+
+    interface GradedResultItem {
+      index: number;
+      verdict: 'correct' | 'partial' | 'incorrect';
+      points: number;
+      feedback: string;
+    }
+
+    const gradedMap = new Map<number, GradedResultItem>();
+    const aiQueue: Array<{
+      index: number;
+      prompt: string;
+      expectedAnswers: string;
+      studentAnswer: string;
+    }> = [];
+
+    for (const item of normalizedItems) {
+      if (item.questionType === 'obj') {
+        const chosen = item.studentAnswer.trim() === '' ? -1 : Number(item.studentAnswer);
+        const isCorrect = !Number.isNaN(chosen) && chosen >= 0 && chosen === item.correctIndex;
+        gradedMap.set(item.index, {
+          index: item.index,
+          verdict: isCorrect ? 'correct' : 'incorrect',
+          points: isCorrect ? 1 : 0,
+          feedback: isCorrect
+            ? 'Exact objective choice matched.'
+            : item.studentAnswer.trim() === ''
+            ? 'No option selected.'
+            : 'Selected option did not match the answer key.',
+        });
+      } else {
+        const typedNorm = normalizeGapAnswerServer(item.studentAnswer);
+        if (!typedNorm) {
+          gradedMap.set(item.index, {
+            index: item.index,
+            verdict: 'incorrect',
+            points: 0,
+            feedback: 'No answer entered.',
+          });
+        } else {
+          const exactMatch = item.acceptedAnswers.some(
+            (acc) => normalizeGapAnswerServer(acc) === typedNorm
+          );
+          if (exactMatch) {
+            gradedMap.set(item.index, {
+              index: item.index,
+              verdict: 'correct',
+              points: 1,
+              feedback: 'Exact answer key matched.',
+            });
+          } else {
+            aiQueue.push({
+              index: item.index,
+              prompt: item.prompt,
+              expectedAnswers: item.acceptedAnswers.join(' / '),
+              studentAnswer: item.studentAnswer.trim(),
+            });
+            // Default deterministic fallback in case AI is unavailable
+            gradedMap.set(item.index, {
+              index: item.index,
+              verdict: 'incorrect',
+              points: 0,
+              feedback: 'Did not match expected answer key.',
+            });
+          }
+        }
+      }
+    }
+
+    let gradedByAi = false;
+    let overallFeedback = '';
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (allowAiSemantic && aiQueue.length > 0 && apiKey) {
+      try {
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: {
+            headers: {
+              'User-Agent': 'aistudio-build',
+            },
+          },
+        });
+
+        const passageBlock = comprehensionPassage
+          ? `COMPREHENSION PASSAGE:\n${comprehensionPassage}\n\n`
+          : '';
+
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: {
+            parts: [
+              {
+                text:
+                  `Subject: ${subject}${classId ? ` | Class: ${classId}` : ''} | Student: ${studentName}\n` +
+                  `${passageBlock}` +
+                  `Evaluate these student fill-in-the-gap / comprehension answers semantically against the prompt, passage (if provided), and expected answer key.\n` +
+                  `Award 1 ("correct") if the student's response conveys the same correct meaning, minor spelling slip, plural/singular form, or valid equivalent phrase; ` +
+                  `0.5 ("partial") if partially accurate or incomplete; 0 ("incorrect") if factually wrong or off-topic.\n\n` +
+                  `ITEMS TO AUTO-GRADE:\n${JSON.stringify(aiQueue, null, 2)}`,
+              },
+            ],
+          },
+          config: {
+            systemInstruction:
+              'You are a fair academic auto-grader evaluating student fill-in-the-gap and reading comprehension responses. Return valid JSON matching the schema.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                overallFeedback: {
+                  type: Type.STRING,
+                  description: 'Concise 1-2 sentence summary of the student comprehension/gap answers.',
+                },
+                items: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      index: { type: Type.INTEGER },
+                      verdict: {
+                        type: Type.STRING,
+                        description: 'One of "correct", "partial", or "incorrect".',
+                      },
+                      points: {
+                        type: Type.NUMBER,
+                        description: '1 for correct, 0.5 for partial, 0 for incorrect.',
+                      },
+                      feedback: {
+                        type: Type.STRING,
+                        description: 'Brief 1-sentence feedback for the student.',
+                      },
+                    },
+                    required: ['index', 'verdict', 'points', 'feedback'],
+                  },
+                },
+              },
+              required: ['overallFeedback', 'items'],
+            },
+          },
+        });
+
+        const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+          overallFeedback?: string;
+          items?: Array<{
+            index?: number;
+            verdict?: string;
+            points?: number;
+            feedback?: string;
+          }>;
+        };
+
+        if (Array.isArray(parsed.items)) {
+          for (const aiItem of parsed.items) {
+            if (typeof aiItem.index !== 'number' || !gradedMap.has(aiItem.index)) continue;
+            const rawPts = typeof aiItem.points === 'number' ? aiItem.points : 0;
+            const points = rawPts >= 0.75 ? 1 : rawPts >= 0.25 ? 0.5 : 0;
+            const verdict: 'correct' | 'partial' | 'incorrect' =
+              points === 1 ? 'correct' : points === 0.5 ? 'partial' : 'incorrect';
+            gradedMap.set(aiItem.index, {
+              index: aiItem.index,
+              verdict,
+              points,
+              feedback: String(aiItem.feedback ?? 'Auto-graded by AI examiner.').trim().slice(0, 260),
+            });
+          }
+          gradedByAi = true;
+          overallFeedback = String(parsed.overallFeedback ?? '').trim().slice(0, 800);
+        }
+      } catch (err) {
+        console.error('AI semantic CBT auto-grade fallback to deterministic:', err);
+      }
+    }
+
+    const orderedItems = normalizedItems.map(
+      (item) =>
+        gradedMap.get(item.index) || {
+          index: item.index,
+          verdict: 'incorrect' as const,
+          points: 0,
+          feedback: '',
+        }
+    );
+    const totalPoints =
+      Math.round(orderedItems.reduce((sum, item) => sum + item.points, 0) * 10) / 10;
+    const totalQuestions = normalizedItems.length;
+    const examScore = Math.round(((totalPoints / Math.max(1, totalQuestions)) * 70) * 10) / 10;
+
+    res.json({
+      correctCount: totalPoints,
+      totalQuestions,
+      examScore,
+      gradedByAi,
+      overallFeedback:
+        overallFeedback ||
+        (gradedByAi
+          ? 'Objective and comprehension/fill-in-the-gap answers were automatically graded.'
+          : 'Automatically graded against the CBT answer key.'),
+      itemPoints: orderedItems.map((i) => i.points),
+      itemFeedbacks: orderedItems.map((i) => i.feedback),
+      items: orderedItems,
+    });
   });
 
   app.post('/api/ai-grade', async (req, res) => {

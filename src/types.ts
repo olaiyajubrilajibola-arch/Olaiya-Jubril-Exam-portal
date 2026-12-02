@@ -63,6 +63,9 @@ export interface Exam {
   classId: string;
   term: string;
   instructions: string;
+  passageTitle?: string;
+  comprehensionPassage?: string;
+  autoGrade?: boolean;
   durationMinutes: number;
   totalMarks: number;
   questionCount: number;
@@ -113,6 +116,10 @@ export interface ExamAttempt {
   durationUsedSeconds: number;
   autoSubmitted?: boolean;
   submissionReason?: SubmissionReason;
+  gradedByAi?: boolean;
+  aiFeedback?: string;
+  itemPoints?: number[];
+  itemFeedbacks?: string[];
   status: 'submitted';
   updatedBy?: string;
   submittedAt?: unknown;

@@ -590,16 +590,21 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
   };
 
   const handleApplyAdminAiCbtScore = async () => {
-    if (!activeCbtAttempt || !aiCbtResult || profile.role !== 'admin') return;
+    if (
+      !activeCbtAttempt ||
+      !aiCbtResult ||
+      (profile.role !== 'admin' && profile.uid !== activeCbtAttempt.teacherId)
+    ) {
+      return;
+    }
     setApplyingAi(true);
     setErrorMsg(null);
     setStatusMsg(null);
 
     try {
       const nextExamScore = roundScore(Math.max(0, Math.min(70, aiCbtResult.recommendedScoreOutOf70)));
-      const nextCorrectCount = Math.max(
-        0,
-        Math.min(activeCbtAttempt.totalQuestions, Math.round(aiCbtResult.recommendedCorrectCount))
+      const nextCorrectCount = roundScore(
+        Math.max(0, Math.min(activeCbtAttempt.totalQuestions, aiCbtResult.recommendedCorrectCount))
       );
 
       const matchedBroadsheet = mergedRows.find(
@@ -615,6 +620,10 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
       batch.update(doc(db, 'attempts', activeCbtAttempt.id), {
         examScore: nextExamScore,
         correctCount: nextCorrectCount,
+        gradedByAi: true,
+        aiFeedback: (aiCbtResult.overallFeedback || '').slice(0, 800),
+        itemPoints: aiCbtResult.items.map((it) => it.points),
+        itemFeedbacks: aiCbtResult.items.map((it) => (it.feedback || '').slice(0, 260)),
         updatedBy: profile.uid,
       });
 
@@ -1345,7 +1354,7 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
                         {aiCbtResult.recommendedScoreOutOf70.toFixed(1)} / 70
                       </p>
                     </div>
-                    {profile.role === 'admin' && (
+                    {(profile.role === 'admin' || profile.uid === activeCbtAttempt.teacherId) && (
                       <button
                         type="button"
                         disabled={applyingAi}

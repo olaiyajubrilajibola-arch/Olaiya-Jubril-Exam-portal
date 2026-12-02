@@ -152,12 +152,15 @@ service cloud.firestore {
 
     function isValidExam(data) {
       return data.keys().hasAll(['title', 'subject', 'classId', 'term', 'instructions', 'durationMinutes', 'totalMarks', 'questionCount', 'status', 'teacherId', 'teacherName', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['title', 'subject', 'classId', 'term', 'instructions', 'durationMinutes', 'totalMarks', 'questionCount', 'status', 'teacherId', 'teacherName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['title', 'subject', 'classId', 'term', 'instructions', 'passageTitle', 'comprehensionPassage', 'autoGrade', 'durationMinutes', 'totalMarks', 'questionCount', 'status', 'teacherId', 'teacherName', 'createdAt', 'updatedAt'])
         && data.title is string && data.title.size() >= 3 && data.title.size() <= 160
         && data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 80
         && data.classId is string && data.classId.size() >= 2 && data.classId.size() <= 32 && isValidId(data.classId)
         && data.term is string && data.term.size() >= 2 && data.term.size() <= 60
         && data.instructions is string && data.instructions.size() <= 1000
+        && (!('passageTitle' in data) || (data.passageTitle is string && data.passageTitle.size() <= 160))
+        && (!('comprehensionPassage' in data) || (data.comprehensionPassage is string && data.comprehensionPassage.size() <= 30000))
+        && (!('autoGrade' in data) || data.autoGrade is bool)
         && data.durationMinutes is number && data.durationMinutes >= 5 && data.durationMinutes <= 240
         && data.totalMarks is number && data.totalMarks == 70
         && data.questionCount is int && data.questionCount >= 0 && data.questionCount <= 200
@@ -202,7 +205,7 @@ service cloud.firestore {
 
     function isValidAttempt(data) {
       return data.keys().hasAll(['examId', 'examTitle', 'subject', 'classId', 'term', 'teacherId', 'studentUid', 'studentName', 'admissionNo', 'answers', 'correctCount', 'totalQuestions', 'examScore', 'durationUsedSeconds', 'autoSubmitted', 'status', 'submittedAt'])
-        && data.keys().hasOnly(['examId', 'examTitle', 'subject', 'classId', 'term', 'teacherId', 'studentUid', 'studentName', 'admissionNo', 'answers', 'correctCount', 'totalQuestions', 'examScore', 'durationUsedSeconds', 'autoSubmitted', 'submissionReason', 'status', 'updatedBy', 'submittedAt'])
+        && data.keys().hasOnly(['examId', 'examTitle', 'subject', 'classId', 'term', 'teacherId', 'studentUid', 'studentName', 'admissionNo', 'answers', 'correctCount', 'totalQuestions', 'examScore', 'durationUsedSeconds', 'autoSubmitted', 'submissionReason', 'gradedByAi', 'aiFeedback', 'itemPoints', 'itemFeedbacks', 'status', 'updatedBy', 'submittedAt'])
         && data.examId is string && isValidId(data.examId)
         && data.examTitle is string && data.examTitle.size() >= 1 && data.examTitle.size() <= 160
         && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 80
@@ -214,11 +217,15 @@ service cloud.firestore {
         && data.admissionNo is string && data.admissionNo.size() <= 40
         && data.answers is list && data.answers.size() >= 1 && data.answers.size() <= 200 && data.answers[0] is string && data.answers[0].size() <= 500
         && data.totalQuestions is int && data.totalQuestions >= 1 && data.totalQuestions <= 200
-        && data.correctCount is int && data.correctCount >= 0 && data.correctCount <= data.totalQuestions
+        && data.correctCount is number && data.correctCount >= 0 && data.correctCount <= data.totalQuestions
         && data.examScore is number && data.examScore >= 0 && data.examScore <= 70
         && data.durationUsedSeconds is int && data.durationUsedSeconds >= 0 && data.durationUsedSeconds <= 14400
         && data.autoSubmitted is bool
         && (!('submissionReason' in data) || data.submissionReason in ['manual', 'time_expired', 'closed_by_teacher'])
+        && (!('gradedByAi' in data) || data.gradedByAi is bool)
+        && (!('aiFeedback' in data) || (data.aiFeedback is string && data.aiFeedback.size() <= 800))
+        && (!('itemPoints' in data) || (data.itemPoints is list && data.itemPoints.size() <= 200))
+        && (!('itemFeedbacks' in data) || (data.itemFeedbacks is list && data.itemFeedbacks.size() <= 200))
         && data.status == 'submitted'
         && (!('updatedBy' in data) || isValidId(data.updatedBy))
         && data.submittedAt is timestamp;
@@ -480,7 +487,7 @@ service cloud.firestore {
           isAdmin()
           || (
             isKnownTeacher(existing().teacherId)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'subject', 'classId', 'term', 'instructions', 'durationMinutes', 'questionCount', 'status', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'subject', 'classId', 'term', 'instructions', 'passageTitle', 'comprehensionPassage', 'autoGrade', 'durationMinutes', 'questionCount', 'status', 'updatedAt'])
           )
         );
       allow delete: if isValidId(examId) && (isAdmin() || isKnownTeacher(existing().teacherId));
@@ -548,10 +555,15 @@ service cloud.firestore {
         && isValidAttempt(incoming())
         && incoming().studentUid == existing().studentUid
         && incoming().submittedAt == existing().submittedAt
-        && incoming().diff(existing()).affectedKeys().hasOnly(['examScore', 'correctCount', 'answers', 'updatedBy'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['examScore', 'correctCount', 'answers', 'gradedByAi', 'aiFeedback', 'itemPoints', 'itemFeedbacks', 'updatedBy'])
         && (
           isAdmin()
           || ('updatedBy' in incoming() && isAdminProfile(incoming().updatedBy))
+          || (
+            isKnownTeacher(existing().teacherId)
+            && 'updatedBy' in incoming()
+            && incoming().updatedBy == existing().teacherId
+          )
         );
       allow delete: if isAdmin() && isValidId(attemptId);
     }
@@ -684,9 +696,7 @@ service cloud.firestore {
           || (
             isKnownTeacher(existing().teacherId)
             && incoming().updatedBy == existing().teacherId
-            && incoming().examScore == existing().examScore
-            && incoming().examRecordedAuto == existing().examRecordedAuto
-            && incoming().diff(existing()).affectedKeys().hasOnly(['testScore', 'totalScore', 'grade', 'testRemarks', 'testGradedByAi', 'updatedBy', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['testScore', 'examScore', 'totalScore', 'grade', 'examRecordedAuto', 'testRemarks', 'testGradedByAi', 'updatedBy', 'updatedAt'])
           )
           || (
             isKnownStudent(incoming().studentUid)

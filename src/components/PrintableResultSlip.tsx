@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { ArrowLeft, CheckCircle2, Printer, XCircle } from 'lucide-react';
+import { ArrowLeft, BookOpen, CheckCircle2, Printer, XCircle } from 'lucide-react';
 import {
   BroadsheetEntry,
   computeGrade,
+  Exam,
   ExamAttempt,
   ExamQuestion,
   getGradeRemark,
@@ -15,6 +16,7 @@ interface PrintableResultSlipProps {
   attempt: ExamAttempt;
   broadsheet?: BroadsheetEntry | null;
   questions?: ExamQuestion[];
+  exam?: Exam | null;
   onBack: () => void;
 }
 
@@ -22,9 +24,11 @@ export const PrintableResultSlip: React.FC<PrintableResultSlipProps> = ({
   attempt,
   broadsheet,
   questions,
+  exam,
   onBack,
 }) => {
   const [showReview, setShowReview] = useState(false);
+  const [showPassageInReview, setShowPassageInReview] = useState(false);
 
   const examScore = roundScore(attempt.examScore);
   const testScore = roundScore(broadsheet?.testScore ?? 0);
@@ -183,14 +187,54 @@ export const PrintableResultSlip: React.FC<PrintableResultSlipProps> = ({
       {/* Optional On-Screen Answer Review */}
       {showReview && questions && questions.length > 0 && (
         <section className="no-print bg-white border border-slate-200 rounded-xl p-6 max-w-4xl mx-auto space-y-4">
-          <h2 className="font-display text-lg font-semibold text-slate-900">
-            Question-by-Question Review
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display text-lg font-semibold text-slate-900">
+                Question-by-Question Review
+              </h2>
+              {attempt.aiFeedback && (
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Auto-Grading Note: {attempt.aiFeedback}
+                </p>
+              )}
+            </div>
+            {exam?.comprehensionPassage?.trim() && (
+              <button
+                type="button"
+                onClick={() => setShowPassageInReview((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg whitespace-nowrap shrink-0"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                {showPassageInReview ? 'Hide Passage' : 'View Comprehension Passage'}
+              </button>
+            )}
+          </div>
+
+          {showPassageInReview && exam?.comprehensionPassage?.trim() && (
+            <div className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+              <p className="text-xs font-bold text-slate-900 uppercase tracking-wide">
+                {exam.passageTitle?.trim() || 'Comprehension Passage'}
+              </p>
+              <div className="text-sm text-slate-800 whitespace-pre-wrap leading-relaxed max-h-64 overflow-y-auto">
+                {exam.comprehensionPassage}
+              </div>
+            </div>
+          )}
+
           <div className="divide-y divide-slate-200">
             {questions.map((q, idx) => {
               const rawAns = attempt.answers[idx];
               const isGap = q.questionType === 'fill_in_gap';
-              const isCorrect = isQuestionAnswerCorrect(q, rawAns);
+              const hasItemPts =
+                Array.isArray(attempt.itemPoints) && typeof attempt.itemPoints[idx] === 'number';
+              const pts = hasItemPts
+                ? attempt.itemPoints![idx]
+                : isQuestionAnswerCorrect(q, rawAns)
+                ? 1
+                : 0;
+              const isCorrect = pts >= 0.75;
+              const isPartial = !isCorrect && pts >= 0.25;
+              const itemFeedback = attempt.itemFeedbacks?.[idx];
               const chosenIdx = isGap ? -1 : Number(rawAns ?? -1);
               return (
                 <div key={q.id} className="py-4 first:pt-0 last:pb-0">
@@ -201,13 +245,22 @@ export const PrintableResultSlip: React.FC<PrintableResultSlipProps> = ({
                     </p>
                     <span
                       className={`inline-flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0 ${
-                        isCorrect ? 'text-emerald-700' : 'text-red-700'
+                        isCorrect
+                          ? 'text-emerald-700'
+                          : isPartial
+                          ? 'text-amber-700'
+                          : 'text-red-700'
                       }`}
                     >
                       {isCorrect ? (
                         <>
                           <CheckCircle2 className="w-4 h-4" />
                           Correct
+                        </>
+                      ) : isPartial ? (
+                        <>
+                          <CheckCircle2 className="w-4 h-4" />
+                          Partial (0.5)
                         </>
                       ) : (
                         <>
@@ -223,6 +276,8 @@ export const PrintableResultSlip: React.FC<PrintableResultSlipProps> = ({
                         className={`px-3 py-2 rounded-lg border ${
                           isCorrect
                             ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                            : isPartial
+                            ? 'border-amber-300 bg-amber-50 text-amber-900'
                             : 'border-red-300 bg-red-50 text-red-900'
                         }`}
                       >
@@ -260,6 +315,11 @@ export const PrintableResultSlip: React.FC<PrintableResultSlipProps> = ({
                         );
                       })}
                     </div>
+                  )}
+                  {itemFeedback && (
+                    <p className="text-xs text-blue-800 mt-1">
+                      <span className="font-medium">Auto-Grading Feedback:</span> {itemFeedback}
+                    </p>
                   )}
                   {q.explanation && (
                     <p className="text-xs text-slate-600 mt-1">

@@ -16,6 +16,8 @@ import {
   AlertCircle,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   FileCheck2,
   Flag,
@@ -50,6 +52,7 @@ import { StudentGradeTrendChart } from './StudentGradeTrendChart';
 
 interface StudentDashboardProps {
   profile: UserProfile;
+  getApiToken?: () => Promise<string | null>;
   onSignOut: () => Promise<void>;
   onSwitchToAdmin?: () => void;
 }
@@ -58,6 +61,7 @@ type StudentTab = 'exams' | 'results' | 'trends' | 'profile';
 
 export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   profile,
+  getApiToken,
   onSignOut,
   onSwitchToAdmin,
 }) => {
@@ -83,6 +87,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [examError, setExamError] = useState<string | null>(null);
   const [runnerNotice, setRunnerNotice] = useState<string | null>(null);
   const [submissionNotice, setSubmissionNotice] = useState<string | null>(null);
+  const [showPassagePanel, setShowPassagePanel] = useState(true);
+  const [passageLargeText, setPassageLargeText] = useState(false);
 
   // Refs to ensure timer expiry & teacher closure always read latest answers and never double-submit
   const examEndTimeMsRef = useRef<number>(0);
@@ -253,7 +259,76 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         return val;
       });
 
-      const examScore = roundScore((correctCount / totalQuestions) * 70);
+      let examScore = roundScore((correctCount / Math.max(1, totalQuestions)) * 70);
+      let gradedByAi = false;
+      let aiFeedback = '';
+      let itemPoints: number[] = questions.map((q, idx) =>
+        isQuestionAnswerCorrect(q, normalizedAnswers[idx]) ? 1 : 0
+      );
+      let itemFeedbacks: string[] = [];
+
+      const hasUnmatchedGapAnswers = questions.some((q, idx) => {
+        if (q.questionType !== 'fill_in_gap') return false;
+        const val = normalizedAnswers[idx].trim();
+        return Boolean(val) && !isQuestionAnswerCorrect(q, val);
+      });
+
+      if (exam.autoGrade !== false && hasUnmatchedGapAnswers && getApiToken) {
+        try {
+          const token = await getApiToken();
+          if (token) {
+            const res = await fetch('/api/auto-grade-cbt', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                subject: exam.subject,
+                classId: exam.classId,
+                studentName: profile.displayName,
+                comprehensionPassage: exam.comprehensionPassage || '',
+                allowAiSemantic: true,
+                items: questions.map((q, idx) => ({
+                  index: idx,
+                  questionType: q.questionType,
+                  prompt: q.prompt,
+                  options: q.options,
+                  correctIndex: q.correctIndex,
+                  acceptedAnswers: q.acceptedAnswers,
+                  studentAnswer: normalizedAnswers[idx],
+                })),
+              }),
+            });
+
+            if (res.ok) {
+              const graded = (await res.json()) as {
+                correctCount?: number;
+                examScore?: number;
+                gradedByAi?: boolean;
+                overallFeedback?: string;
+                itemPoints?: number[];
+                itemFeedbacks?: string[];
+              };
+              if (typeof graded.correctCount === 'number' && typeof graded.examScore === 'number') {
+                correctCount = Math.max(0, Math.min(totalQuestions, roundScore(graded.correctCount)));
+                examScore = Math.max(0, Math.min(70, roundScore(graded.examScore)));
+                gradedByAi = Boolean(graded.gradedByAi);
+                aiFeedback = String(graded.overallFeedback || '').slice(0, 800);
+                if (Array.isArray(graded.itemPoints) && graded.itemPoints.length === totalQuestions) {
+                  itemPoints = graded.itemPoints;
+                }
+                if (Array.isArray(graded.itemFeedbacks) && graded.itemFeedbacks.length === totalQuestions) {
+                  itemFeedbacks = graded.itemFeedbacks.map((f) => String(f || '').slice(0, 260));
+                }
+              }
+            }
+          }
+        } catch {
+          // Graceful fallback to deterministic exact auto-grading
+        }
+      }
+
       const attemptId = sanitizeId(`att_${exam.id}_${profile.uid}`);
 
       const attemptPayload: Omit<ExamAttempt, 'id'> = {
@@ -273,6 +348,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         durationUsedSeconds: Math.max(0, Math.min(14400, Math.round(usedSeconds))),
         autoSubmitted: reason !== 'manual',
         submissionReason: reason,
+        gradedByAi,
+        ...(aiFeedback ? { aiFeedback } : {}),
+        itemPoints,
+        ...(itemFeedbacks.length > 0 ? { itemFeedbacks } : {}),
         status: 'submitted',
         submittedAt: serverTimestamp(),
       };
@@ -396,7 +475,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       }
       setActiveTab('results');
     },
-    [profile]
+    [profile, getApiToken]
   );
 
   const finalizeAndSubmitExam = useCallback(
@@ -653,6 +732,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       setFlagged(initialFlagged);
       setSecondsRemaining(remainingNow);
       setTotalExamSeconds(effectiveTotalSec);
+      setShowPassagePanel(true);
       setShowSubmitModal(false);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `examSessions/${exam.id}`);
@@ -693,6 +773,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   if (runningExam && runningQuestions.length > 0) {
     const activeQuestion = runningQuestions[currentIdx];
     const isGapQuestion = activeQuestion.questionType === 'fill_in_gap';
+    const hasPassage = Boolean(runningExam.comprehensionPassage?.trim());
     const answeredCount = answers.filter((a) => a.trim().length > 0).length;
     const isTimeLow = secondsRemaining < 300;
     const isTimeCritical = secondsRemaining <= 60;
@@ -710,11 +791,27 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 {runningExam.title}
               </p>
               <p className="text-xs text-slate-500 truncate">
-                {runningExam.subject} · {runningExam.classId} · 70 Marks · Auto-submits at 00:00
+                {runningExam.subject} · {runningExam.classId} · 70 Marks · {runningExam.autoGrade !== false ? 'Auto-Graded' : 'CBT Exam'} · Auto-submits at 00:00
               </p>
             </div>
 
-            <div className="flex items-center gap-4 shrink-0">
+            <div className="flex items-center gap-3 shrink-0">
+              {hasPassage && (
+                <button
+                  type="button"
+                  onClick={() => setShowPassagePanel((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span>{showPassagePanel ? 'Hide Passage' : 'Read Passage'}</span>
+                  {showPassagePanel ? (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              )}
+
               <div
                 aria-live="polite"
                 className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border font-mono text-sm font-semibold tabular-nums ${
@@ -740,7 +837,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 onClick={() => setShowSubmitModal(true)}
                 className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
-                {submittingExam ? 'Submitting...' : 'Submit Exam'}
+                {submittingExam ? 'Grading...' : 'Submit Exam'}
               </button>
             </div>
           </div>
@@ -768,190 +865,264 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         </header>
 
         <main className="flex-1 max-w-7xl w-full mx-auto px-6 py-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-          {/* Question Stage */}
-          <section className="lg:col-span-8 bg-white border border-slate-200 rounded-xl p-8">
-            <div className="flex items-center justify-between gap-4 pb-4 mb-6 border-b border-slate-100">
-              <div className="flex items-center gap-3">
-                <span className="text-sm font-semibold text-slate-900 tabular-nums">
-                  Question {currentIdx + 1} of {runningQuestions.length}
-                </span>
-                <span className="text-xs text-slate-400" aria-hidden="true">·</span>
-                <span className="text-xs font-medium text-slate-600">
-                  {isGapQuestion ? 'Fill in the Gap' : 'Objective (OBJ)'}
-                </span>
+          {/* Comprehension Passage Reader Pane */}
+          {hasPassage && showPassagePanel && (
+            <aside className="lg:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden lg:sticky lg:top-24">
+              <div className="px-6 py-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 min-w-0">
+                  <BookOpen className="w-4 h-4 text-blue-700 shrink-0" />
+                  <h2 className="font-display text-sm font-bold text-slate-900 truncate">
+                    {runningExam.passageTitle?.trim() || 'Comprehension Passage'}
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPassageLargeText((prev) => !prev)}
+                  className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-md whitespace-nowrap shrink-0"
+                >
+                  {passageLargeText ? 'Standard Text' : 'Larger Text'}
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  const next = [...flagged];
-                  next[currentIdx] = !next[currentIdx];
-                  setFlagged(next);
-                }}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
-                  flagged[currentIdx]
-                    ? 'bg-amber-50 border-amber-300 text-amber-800'
-                    : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+              <div
+                className={`p-6 max-h-[42vh] lg:max-h-[calc(100vh-12rem)] overflow-y-auto whitespace-pre-wrap text-slate-800 leading-relaxed ${
+                  passageLargeText ? 'text-base sm:text-lg leading-loose' : 'text-sm sm:text-base'
                 }`}
               >
-                <Flag className="w-3.5 h-3.5" />
-                {flagged[currentIdx] ? 'Flagged for Review' : 'Flag Question'}
-              </button>
-            </div>
-
-            <p className="text-base sm:text-lg font-medium text-slate-900 leading-relaxed mb-6">
-              {activeQuestion.prompt}
-            </p>
-
-            {isGapQuestion ? (
-              <div className="space-y-3">
-                <label className="block text-xs font-semibold text-slate-700">
-                  Enter your answer to fill the gap
-                </label>
-                <input
-                  type="text"
-                  autoFocus
-                  value={answers[currentIdx] || ''}
-                  onChange={(e) => {
-                    const next = [...answers];
-                    next[currentIdx] = e.target.value;
-                    answersRef.current = next;
-                    setAnswers(next);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && currentIdx < runningQuestions.length - 1) {
-                      e.preventDefault();
-                      setCurrentIdx((i) => i + 1);
-                    }
-                  }}
-                  placeholder="Type your exact answer here..."
-                  className="w-full px-4 py-3.5 text-base font-medium border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                />
-                <p className="text-xs text-slate-500">
-                  Answers are graded automatically (case-insensitive).
-                </p>
+                {runningExam.comprehensionPassage}
               </div>
-            ) : (
-              <div className="space-y-3">
-                {activeQuestion.options.map((opt, optIdx) => {
-                  const isSelected = answers[currentIdx] === String(optIdx);
-                  return (
-                    <button
-                      key={optIdx}
-                      type="button"
-                      onClick={() => {
-                        const next = [...answers];
-                        next[currentIdx] = String(optIdx);
-                        answersRef.current = next;
-                        setAnswers(next);
-                      }}
-                      className={`w-full text-left px-4 py-3.5 rounded-lg border transition-colors flex items-start gap-3 ${
-                        isSelected
-                          ? 'border-blue-600 bg-blue-50 text-slate-900 ring-1 ring-blue-600'
-                          : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
-                      }`}
-                    >
-                      <span
-                        className={`w-6 h-6 rounded-md font-mono text-xs font-bold flex items-center justify-center shrink-0 mt-0.5 ${
+            </aside>
+          )}
+
+          {/* Question Stage */}
+          <div className={`${hasPassage && showPassagePanel ? 'lg:col-span-7 space-y-6' : 'lg:col-span-8'}`}>
+            <section className="bg-white border border-slate-200 rounded-xl p-8">
+              <div className="flex items-center justify-between gap-4 pb-4 mb-6 border-b border-slate-100">
+                <div className="flex items-center gap-3">
+                  <span className="text-sm font-semibold text-slate-900 tabular-nums">
+                    Question {currentIdx + 1} of {runningQuestions.length}
+                  </span>
+                  <span className="text-xs text-slate-400" aria-hidden="true">·</span>
+                  <span className="text-xs font-medium text-slate-600">
+                    {isGapQuestion ? 'Fill in the Gap' : 'Objective (OBJ)'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = [...flagged];
+                    next[currentIdx] = !next[currentIdx];
+                    setFlagged(next);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                    flagged[currentIdx]
+                      ? 'bg-amber-50 border-amber-300 text-amber-800'
+                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  <Flag className="w-3.5 h-3.5" />
+                  {flagged[currentIdx] ? 'Flagged for Review' : 'Flag Question'}
+                </button>
+              </div>
+
+              <p className="text-base sm:text-lg font-medium text-slate-900 leading-relaxed mb-6">
+                {activeQuestion.prompt}
+              </p>
+
+              {isGapQuestion ? (
+                <div className="space-y-3">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Enter your answer to fill the gap
+                  </label>
+                  <input
+                    type="text"
+                    autoFocus
+                    value={answers[currentIdx] || ''}
+                    onChange={(e) => {
+                      const next = [...answers];
+                      next[currentIdx] = e.target.value;
+                      answersRef.current = next;
+                      setAnswers(next);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && currentIdx < runningQuestions.length - 1) {
+                        e.preventDefault();
+                        setCurrentIdx((i) => i + 1);
+                      }
+                    }}
+                    placeholder="Type your exact answer here..."
+                    className="w-full px-4 py-3.5 text-base font-medium border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  <p className="text-xs text-slate-500">
+                    {runningExam.autoGrade !== false
+                      ? 'Answers are automatically graded upon submission (supports exact and equivalent comprehension phrasing).'
+                      : 'Answers are graded automatically against the answer key (case-insensitive).'}
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {activeQuestion.options.map((opt, optIdx) => {
+                    const isSelected = answers[currentIdx] === String(optIdx);
+                    return (
+                      <button
+                        key={optIdx}
+                        type="button"
+                        onClick={() => {
+                          const next = [...answers];
+                          next[currentIdx] = String(optIdx);
+                          answersRef.current = next;
+                          setAnswers(next);
+                        }}
+                        className={`w-full text-left px-4 py-3.5 rounded-lg border transition-colors flex items-start gap-3 ${
                           isSelected
-                            ? 'bg-blue-700 text-white'
-                            : 'bg-slate-100 text-slate-700'
+                            ? 'border-blue-600 bg-blue-50 text-slate-900 ring-1 ring-blue-600'
+                            : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
                         }`}
                       >
-                        {['A', 'B', 'C', 'D'][optIdx]}
-                      </span>
-                      <span className="text-sm sm:text-base">{opt}</span>
+                        <span
+                          className={`w-6 h-6 rounded-md font-mono text-xs font-bold flex items-center justify-center shrink-0 mt-0.5 ${
+                            isSelected
+                              ? 'bg-blue-700 text-white'
+                              : 'bg-slate-100 text-slate-700'
+                          }`}
+                        >
+                          {['A', 'B', 'C', 'D'][optIdx]}
+                        </span>
+                        <span className="text-sm sm:text-base">{opt}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="mt-8 pt-6 border-t border-slate-100 flex items-center justify-between gap-4">
+                <button
+                  type="button"
+                  disabled={currentIdx === 0}
+                  onClick={() => setCurrentIdx((i) => Math.max(0, i - 1))}
+                  className="px-4 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  Previous
+                </button>
+
+                {currentIdx < runningQuestions.length - 1 ? (
+                  <button
+                    type="button"
+                    onClick={() => setCurrentIdx((i) => Math.min(runningQuestions.length - 1, i + 1))}
+                    className="px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Next Question
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setShowSubmitModal(true)}
+                    className="px-5 py-2.5 text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Finish & Submit Exam
+                  </button>
+                )}
+              </div>
+            </section>
+
+            {/* Compact Question Navigator when Passage Split-View is Active */}
+            {hasPassage && showPassagePanel && (
+              <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+                <div className="flex items-center justify-between gap-4">
+                  <h2 className="font-display text-sm font-semibold text-slate-900">
+                    Question Navigator
+                  </h2>
+                  <p className="text-xs text-slate-500 tabular-nums">
+                    {answeredCount} of {runningQuestions.length} answered
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-6 sm:grid-cols-10 gap-2">
+                  {runningQuestions.map((q, idx) => {
+                    const isAnswered = (answers[idx] || '').trim().length > 0;
+                    const isFlagged = flagged[idx];
+                    const isCurrent = idx === currentIdx;
+                    return (
+                      <button
+                        key={q.id}
+                        type="button"
+                        onClick={() => setCurrentIdx(idx)}
+                        className={`h-9 rounded-lg font-mono text-xs font-semibold transition-colors ${
+                          isCurrent
+                            ? 'ring-2 ring-slate-900 bg-slate-900 text-white'
+                            : isFlagged
+                            ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                            : isAnswered
+                            ? 'bg-blue-100 text-blue-900 border border-blue-200'
+                            : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {idx + 1}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+          </div>
+
+          {/* Standard Sidebar Question Navigator when no passage or passage collapsed */}
+          {(!hasPassage || !showPassagePanel) && (
+            <aside className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+              <div>
+                <h2 className="font-display text-sm font-semibold text-slate-900">
+                  Question Navigator
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                  {answeredCount} of {runningQuestions.length} answered
+                </p>
+              </div>
+
+              <div className="grid grid-cols-5 gap-2">
+                {runningQuestions.map((q, idx) => {
+                  const isAnswered = (answers[idx] || '').trim().length > 0;
+                  const isFlagged = flagged[idx];
+                  const isCurrent = idx === currentIdx;
+                  return (
+                    <button
+                      key={q.id}
+                      type="button"
+                      onClick={() => setCurrentIdx(idx)}
+                      className={`h-10 rounded-lg font-mono text-xs font-semibold transition-colors relative ${
+                        isCurrent
+                          ? 'ring-2 ring-slate-900 bg-slate-900 text-white'
+                          : isFlagged
+                          ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                          : isAnswered
+                          ? 'bg-blue-100 text-blue-900 border border-blue-200'
+                          : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {idx + 1}
                     </button>
                   );
                 })}
               </div>
-            )}
 
-            <div className="mt-8 pt-6 border-t border-slate-100 flex items-center justify-between gap-4">
-              <button
-                type="button"
-                disabled={currentIdx === 0}
-                onClick={() => setCurrentIdx((i) => Math.max(0, i - 1))}
-                className="px-4 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0"
-              >
-                Previous
-              </button>
-
-              {currentIdx < runningQuestions.length - 1 ? (
-                <button
-                  type="button"
-                  onClick={() => setCurrentIdx((i) => Math.min(runningQuestions.length - 1, i + 1))}
-                  className="px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                >
-                  Next Question
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setShowSubmitModal(true)}
-                  className="px-5 py-2.5 text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                >
-                  Finish & Submit Exam
-                </button>
-              )}
-            </div>
-          </section>
-
-          {/* Question Navigator Grid */}
-          <aside className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-            <div>
-              <h2 className="font-display text-sm font-semibold text-slate-900">
-                Question Navigator
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                {answeredCount} of {runningQuestions.length} answered
-              </p>
-            </div>
-
-            <div className="grid grid-cols-5 gap-2">
-              {runningQuestions.map((q, idx) => {
-                const isAnswered = (answers[idx] || '').trim().length > 0;
-                const isFlagged = flagged[idx];
-                const isCurrent = idx === currentIdx;
-                return (
-                  <button
-                    key={q.id}
-                    type="button"
-                    onClick={() => setCurrentIdx(idx)}
-                    className={`h-10 rounded-lg font-mono text-xs font-semibold transition-colors relative ${
-                      isCurrent
-                        ? 'ring-2 ring-slate-900 bg-slate-900 text-white'
-                        : isFlagged
-                        ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                        : isAnswered
-                        ? 'bg-blue-100 text-blue-900 border border-blue-200'
-                        : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'
-                    }`}
-                  >
-                    {idx + 1}
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="pt-4 border-t border-slate-100 grid grid-cols-2 gap-2 text-xs text-slate-600">
-              <div className="flex items-center gap-2">
-                <span className="w-3 h-3 rounded bg-blue-100 border border-blue-200 inline-block" />
-                <span>Answered</span>
+              <div className="pt-4 border-t border-slate-100 grid grid-cols-2 gap-2 text-xs text-slate-600">
+                <div className="flex items-center gap-2">
+                  <span className="w-3 h-3 rounded bg-blue-100 border border-blue-200 inline-block" />
+                  <span>Answered</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="w-3 h-3 rounded bg-amber-100 border border-amber-300 inline-block" />
+                  <span>Flagged</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="w-3 h-3 rounded bg-slate-50 border border-slate-200 inline-block" />
+                  <span>Unanswered</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="w-3 h-3 rounded bg-slate-900 inline-block" />
+                  <span>Current</span>
+                </div>
               </div>
-              <div className="flex items-center gap-2">
-                <span className="w-3 h-3 rounded bg-amber-100 border border-amber-300 inline-block" />
-                <span>Flagged</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="w-3 h-3 rounded bg-slate-50 border border-slate-200 inline-block" />
-                <span>Unanswered</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="w-3 h-3 rounded bg-slate-900 inline-block" />
-                <span>Current</span>
-              </div>
-            </div>
-          </aside>
+            </aside>
+          )}
         </main>
 
         {showSubmitModal && (
@@ -1176,6 +1347,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 `${selectedAttempt.classId}_${selectedAttempt.subject}`
               )}
               questions={selectedQuestions}
+              exam={exams.find((e) => e.id === selectedAttempt.examId)}
               onBack={() => setSelectedAttempt(null)}
             />
           ) : activeTab === 'exams' ? (
@@ -1260,6 +1432,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                                 <p className="font-semibold text-slate-900">{exam.title}</p>
                                 <p className="text-xs text-slate-500 mt-0.5">
                                   {exam.subject} · {exam.term} · 70 Marks
+                                  {exam.comprehensionPassage?.trim() ? ' · Includes Reading Passage' : ''}
                                 </p>
                               </td>
                               <td className="py-4 px-4 font-mono text-xs text-slate-700">
