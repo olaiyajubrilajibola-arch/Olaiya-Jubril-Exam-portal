@@ -1,0 +1,707 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User profile and role assignment for student, teacher, or admin access.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Profile UID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "description": "Verified Google account email address for admins, or empty for unlinked name-only accounts.",
+          "maxLength": 150
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Full display name of the student, teacher, or administrator.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["student", "teacher", "admin"],
+          "description": "Portal role assigned to the user."
+        },
+        "classId": {
+          "type": "string",
+          "description": "Assigned class code for students (e.g., SS2) or primary class.",
+          "maxLength": 32
+        },
+        "identifier": {
+          "type": "string",
+          "description": "Optional staff or student label (empty when not used).",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was last updated."
+        }
+      },
+      "required": ["uid", "email", "displayName", "role", "classId", "identifier", "createdAt", "updatedAt"]
+    },
+    "AdminGrant": {
+      "title": "AdminGrant",
+      "description": "Explicit admin privilege document keyed by admin UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 150
+        },
+        "grantedBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "grantedBy", "createdAt"]
+    },
+    "StaffInvite": {
+      "title": "StaffInvite",
+      "description": "Admin-issued staff invitation allowing verified teacher onboarding.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 150
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "staffId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "role": {
+          "type": "string",
+          "enum": ["teacher"]
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["code", "email", "fullName", "staffId", "role", "isActive", "createdBy", "createdAt"]
+    },
+    "TeacherRequest": {
+      "title": "TeacherRequest",
+      "description": "Pending request submitted by a signed-in user seeking teacher approval.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 150
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "department": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "department", "status", "createdAt", "updatedAt"]
+    },
+    "AcademicClass": {
+      "title": "AcademicClass",
+      "description": "School class configuration such as JSS1-SS3 with subjects list.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "term": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "subjects": {
+          "type": "array",
+          "description": "Bounded list of up to 20 subjects taught in this class."
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["code", "name", "term", "subjects", "isActive", "createdBy", "createdAt", "updatedAt"]
+    },
+    "RosterStudent": {
+      "title": "RosterStudent",
+      "description": "Class enrollment record linking a student name to a class (no PII or required admission number).",
+      "type": "object",
+      "properties": {
+        "admissionNo": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "classId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "linkedUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["admissionNo", "fullName", "classId", "linkedUid", "isActive", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Exam": {
+      "title": "Exam",
+      "description": "Computer-Based Test exam created by a teacher and graded out of 70 marks.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "classId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "term": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "instructions": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "durationMinutes": {
+          "type": "number"
+        },
+        "totalMarks": {
+          "type": "number",
+          "description": "Always 70 for CBT exam component."
+        },
+        "questionCount": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "published", "closed"]
+        },
+        "teacherId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "teacherName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["title", "subject", "classId", "term", "instructions", "durationMinutes", "totalMarks", "questionCount", "status", "teacherId", "teacherName", "createdAt", "updatedAt"]
+    },
+    "ExamQuestion": {
+      "title": "ExamQuestion",
+      "description": "CBT question supporting both Objective (OBJ) and Fill-in-the-Gap formats.",
+      "type": "object",
+      "properties": {
+        "examId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "teacherId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "examStatus": {
+          "type": "string",
+          "enum": ["draft", "published", "closed"]
+        },
+        "orderIndex": {
+          "type": "number"
+        },
+        "questionType": {
+          "type": "string",
+          "enum": ["obj", "fill_in_gap"],
+          "description": "Objective multiple-choice (obj) or Fill-in-the-Gap (fill_in_gap)."
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 2000
+        },
+        "options": {
+          "type": "array",
+          "description": "4 choices for obj questions, or empty array for fill_in_gap questions."
+        },
+        "correctIndex": {
+          "type": "number",
+          "description": "0-based index (0-3) for obj questions, or -1 for fill_in_gap."
+        },
+        "acceptedAnswers": {
+          "type": "array",
+          "description": "Accepted answer strings for fill_in_gap questions."
+        },
+        "explanation": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["examId", "teacherId", "examStatus", "orderIndex", "questionType", "prompt", "options", "correctIndex", "acceptedAnswers", "explanation", "createdAt"]
+    },
+    "ExamAttempt": {
+      "title": "ExamAttempt",
+      "description": "Immutable student CBT exam submission and auto-graded score out of 70.",
+      "type": "object",
+      "properties": {
+        "examId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "examTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "classId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "term": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "teacherId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "admissionNo": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "answers": {
+          "type": "array",
+          "description": "Bounded list of student answer strings (option index or typed text)."
+        },
+        "correctCount": {
+          "type": "number"
+        },
+        "totalQuestions": {
+          "type": "number"
+        },
+        "examScore": {
+          "type": "number",
+          "description": "Auto-graded CBT score scaled to 70."
+        },
+        "durationUsedSeconds": {
+          "type": "number"
+        },
+        "autoSubmitted": {
+          "type": "boolean",
+          "description": "True if submitted automatically when the countdown timer expired."
+        },
+        "submissionReason": {
+          "type": "string",
+          "enum": ["manual", "time_expired", "closed_by_teacher"],
+          "description": "Reason the exam attempt was finalized."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["submitted"]
+        },
+        "submittedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["examId", "examTitle", "subject", "classId", "term", "teacherId", "studentUid", "studentName", "admissionNo", "answers", "correctCount", "totalQuestions", "examScore", "durationUsedSeconds", "autoSubmitted", "status", "submittedAt"]
+    },
+    "ExamSession": {
+      "title": "ExamSession",
+      "description": "Live per-student CBT exam session tracking real-time progress and manual teacher closure.",
+      "type": "object",
+      "properties": {
+        "examId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "examTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "classId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "term": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "teacherId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "admissionNo": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "status": {
+          "type": "string",
+          "enum": ["in_progress", "submitted", "closed_by_teacher"]
+        },
+        "answeredCount": {
+          "type": "number"
+        },
+        "totalQuestions": {
+          "type": "number"
+        },
+        "currentQuestionIndex": {
+          "type": "number"
+        },
+        "flaggedCount": {
+          "type": "number"
+        },
+        "answers": {
+          "type": "array",
+          "description": "Bounded list of live student answer strings."
+        },
+        "startedAtMs": {
+          "type": "number"
+        },
+        "endsAtMs": {
+          "type": "number"
+        },
+        "closedBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "closedReason": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "startedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["examId", "examTitle", "subject", "classId", "term", "teacherId", "studentUid", "studentName", "admissionNo", "status", "answeredCount", "totalQuestions", "currentQuestionIndex", "flaggedCount", "answers", "startedAtMs", "endsAtMs", "closedBy", "closedReason", "startedAt", "updatedAt"]
+    },
+    "BroadsheetEntry": {
+      "title": "BroadsheetEntry",
+      "description": "Class broadsheet record combining automatic CBT exam score (max 70) and teacher-input test score (max 30).",
+      "type": "object",
+      "properties": {
+        "classId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "term": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "studentKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "studentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "admissionNo": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "teacherId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "examId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "lastAttemptId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "examScore": {
+          "type": "number",
+          "description": "CBT Exam score out of 70."
+        },
+        "testScore": {
+          "type": "number",
+          "description": "Teacher-entered Continuous Assessment test score out of 30."
+        },
+        "totalScore": {
+          "type": "number",
+          "description": "Combined examScore + testScore out of 100."
+        },
+        "grade": {
+          "type": "string",
+          "enum": ["A", "B", "C", "D", "E", "F"]
+        },
+        "examRecordedAuto": {
+          "type": "boolean"
+        },
+        "testRemarks": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional teacher or AI grading feedback for the 30% test score."
+        },
+        "testGradedByAi": {
+          "type": "boolean",
+          "description": "True if the 30% test score was graded with AI assistance."
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["classId", "subject", "term", "studentKey", "studentUid", "studentName", "admissionNo", "teacherId", "examId", "lastAttemptId", "examScore", "testScore", "totalScore", "grade", "examRecordedAuto", "updatedBy", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles containing PII and role assignment."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminGrant" },
+      "description": "Explicit admin role grant documents."
+    },
+    "/staffInvites/{inviteCode}": {
+      "schema": { "$ref": "#/entities/StaffInvite" },
+      "description": "Admin-issued teacher invitations keyed by invite code."
+    },
+    "/teacherRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/TeacherRequest" },
+      "description": "Pending teacher access requests."
+    },
+    "/classes/{classId}": {
+      "schema": { "$ref": "#/entities/AcademicClass" },
+      "description": "School class configurations (JSS1-SS3)."
+    },
+    "/rosters/{rosterId}": {
+      "schema": { "$ref": "#/entities/RosterStudent" },
+      "description": "Class enrollment roster entries without PII."
+    },
+    "/exams/{examId}": {
+      "schema": { "$ref": "#/entities/Exam" },
+      "description": "Teacher-created CBT exams."
+    },
+    "/exams/{examId}/questions/{questionId}": {
+      "schema": { "$ref": "#/entities/ExamQuestion" },
+      "description": "Multiple-choice questions belonging to an exam."
+    },
+    "/attempts/{attemptId}": {
+      "schema": { "$ref": "#/entities/ExamAttempt" },
+      "description": "Student CBT exam submissions and auto-graded scores."
+    },
+    "/examSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/ExamSession" },
+      "description": "Live per-student CBT exam sessions for teacher monitoring and manual closure."
+    },
+    "/broadsheets/{entryId}": {
+      "schema": { "$ref": "#/entities/BroadsheetEntry" },
+      "description": "Class broadsheet records (70 Exam + 30 Test = 100 Total)."
+    }
+  }
+}

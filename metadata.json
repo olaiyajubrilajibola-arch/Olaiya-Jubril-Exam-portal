@@ -1,0 +1,6 @@
+{
+  "name": "Meridian CBT",
+  "description": "Multi-role Computer-Based Testing portal with automated question conversion, student exam runner, printable 70/30 results, class broadsheets, and admin governance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

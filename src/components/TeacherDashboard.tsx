@@ -1,0 +1,1774 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  Activity,
+  AlertCircle,
+  BookOpenCheck,
+  CheckCircle2,
+  ClipboardCheck,
+  Download,
+  FileSpreadsheet,
+  FileUp,
+  Lock,
+  LogOut,
+  Plus,
+  Printer,
+  Save,
+  Send,
+  Shield,
+  Sparkles,
+  Trash2,
+  Upload,
+  UserPlus,
+} from 'lucide-react';
+import { db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  AcademicClass,
+  buildBroadsheetId,
+  buildRosterId,
+  BroadsheetEntry,
+  computeGrade,
+  DraftQuestion,
+  Exam,
+  ExamAttempt,
+  ExamSession,
+  RosterStudent,
+  roundScore,
+  sanitizeId,
+  UserProfile,
+} from '../types';
+import {
+  DEFAULT_CLASSES,
+  downloadBroadsheetCsv,
+  formatTimestamp,
+  SAMPLE_QUESTION_SHEET,
+} from '../utils/schoolData';
+import { ExamDashboard } from './ExamDashboard';
+import {
+  LinkedAcademicRecordRow,
+  TestScoreGradingPanel,
+} from './TestScoreGradingPanel';
+
+interface TeacherDashboardProps {
+  profile: UserProfile;
+  availableClasses: AcademicClass[];
+  getApiToken: () => Promise<string | null>;
+  onSignOut: () => Promise<void>;
+  onSwitchToAdmin?: () => void;
+}
+
+type TeacherTab = 'exams' | 'monitor' | 'test_scores' | 'converter' | 'broadsheets';
+
+export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
+  profile,
+  availableClasses,
+  getApiToken,
+  onSignOut,
+  onSwitchToAdmin,
+}) => {
+  const [activeTab, setActiveTab] = useState<TeacherTab>('exams');
+  const [selectedMonitorExamId, setSelectedMonitorExamId] = useState<string | null>(null);
+  const [exams, setExams] = useState<Exam[]>([]);
+  const [attempts, setAttempts] = useState<ExamAttempt[]>([]);
+  const [examSessions, setExamSessions] = useState<ExamSession[]>([]);
+  const [rosters, setRosters] = useState<RosterStudent[]>([]);
+  const [broadsheets, setBroadsheets] = useState<BroadsheetEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const classList = useMemo(
+    () =>
+      availableClasses.length > 0
+        ? availableClasses
+        : DEFAULT_CLASSES.map((c) => ({ ...c, isActive: true, createdBy: 'system' })),
+    [availableClasses]
+  );
+
+  // --- Converter / Exam Builder State ---
+  const [examTitle, setExamTitle] = useState('');
+  const [examClassId, setExamClassId] = useState(classList[4]?.code || 'SS2');
+  const [examSubject, setExamSubject] = useState('Mathematics');
+  const [examTerm, setExamTerm] = useState('First Term 2026');
+  const [durationMinutes, setDurationMinutes] = useState(40);
+  const [instructions, setInstructions] = useState(
+    'Answer all questions carefully. The CBT examination carries 70 marks and will be recorded automatically upon submission.'
+  );
+  const [rawQuestionText, setRawQuestionText] = useState('');
+  const [uploadedFile, setUploadedFile] = useState<{
+    name: string;
+    mimeType: string;
+    base64?: string;
+  } | null>(null);
+  const [questionMode, setQuestionMode] = useState<'mixed' | 'obj' | 'fill_in_gap'>('mixed');
+  const [converting, setConverting] = useState(false);
+  const [convertError, setConvertError] = useState<string | null>(null);
+  const [convertNotice, setConvertNotice] = useState<string | null>(null);
+  const [draftQuestions, setDraftQuestions] = useState<DraftQuestion[]>([]);
+  const [savingExam, setSavingExam] = useState(false);
+
+  // --- Broadsheet & Test Score State ---
+  const [bsClassId, setBsClassId] = useState(classList[4]?.code || 'SS2');
+  const [bsSubject, setBsSubject] = useState('Mathematics');
+  const [testScoreEdits, setTestScoreEdits] = useState<Record<string, string>>({});
+  const [testRemarkEdits, setTestRemarkEdits] = useState<Record<string, string>>({});
+  const [savingBroadsheet, setSavingBroadsheet] = useState(false);
+  const [bsStatusMsg, setBsStatusMsg] = useState<string | null>(null);
+  const [newStudentName, setNewStudentName] = useState('');
+  const [addingRoster, setAddingRoster] = useState(false);
+
+  useEffect(() => {
+    const isAdmin = profile.role === 'admin';
+    const examsQuery = isAdmin
+      ? collection(db, 'exams')
+      : query(collection(db, 'exams'), where('teacherId', '==', profile.uid));
+
+    const unsubExams = onSnapshot(
+      examsQuery,
+      (snap) => {
+        setExams(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Exam, 'id'>) })));
+        setLoading(false);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'exams')
+    );
+
+    const attemptsQuery = isAdmin
+      ? collection(db, 'attempts')
+      : query(collection(db, 'attempts'), where('teacherId', '==', profile.uid));
+    const unsubAttempts = onSnapshot(
+      attemptsQuery,
+      (snap) => {
+        setAttempts(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) }))
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'attempts')
+    );
+
+    const rostersQuery = query(collection(db, 'rosters'), where('isActive', '==', true));
+    const unsubRosters = onSnapshot(
+      rostersQuery,
+      (snap) => {
+        setRosters(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<RosterStudent, 'id'>) }))
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'rosters')
+    );
+
+    const broadsheetQuery = isAdmin
+      ? collection(db, 'broadsheets')
+      : query(collection(db, 'broadsheets'), where('teacherId', '==', profile.uid));
+    const unsubBroadsheets = onSnapshot(
+      broadsheetQuery,
+      (snap) => {
+        setBroadsheets(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<BroadsheetEntry, 'id'>) }))
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'broadsheets')
+    );
+
+    const sessionsQuery = isAdmin
+      ? collection(db, 'examSessions')
+      : query(collection(db, 'examSessions'), where('teacherId', '==', profile.uid));
+    const unsubSessions = onSnapshot(
+      sessionsQuery,
+      (snap) => {
+        setExamSessions(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamSession, 'id'>) }))
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'examSessions')
+    );
+
+    return () => {
+      unsubExams();
+      unsubAttempts();
+      unsubRosters();
+      unsubBroadsheets();
+      unsubSessions();
+    };
+  }, [profile.uid, profile.role]);
+
+  const activeLiveSessionsCount = useMemo(
+    () => examSessions.filter((s) => s.status === 'in_progress').length,
+    [examSessions]
+  );
+
+  const currentClassSubjects = useMemo(() => {
+    const found = classList.find((c) => c.code === bsClassId);
+    return found?.subjects || ['Mathematics', 'English Language', 'Physics', 'Chemistry', 'Biology'];
+  }, [classList, bsClassId]);
+
+  const converterSubjects = useMemo(() => {
+    const found = classList.find((c) => c.code === examClassId);
+    return found?.subjects || ['Mathematics', 'English Language', 'Physics', 'Chemistry', 'Biology'];
+  }, [classList, examClassId]);
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setConvertError(null);
+    setConvertNotice(null);
+
+    const ext = file.name.toLowerCase();
+    if (ext.endsWith('.txt') || ext.endsWith('.md') || ext.endsWith('.csv') || ext.endsWith('.json')) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        setRawQuestionText(String(reader.result || ''));
+        setUploadedFile({ name: file.name, mimeType: file.type || 'text/plain' });
+      };
+      reader.readAsText(file);
+    } else if (
+      file.type === 'application/pdf' ||
+      file.type === 'image/png' ||
+      file.type === 'image/jpeg' ||
+      file.type === 'image/webp'
+    ) {
+      if (file.size > 8 * 1024 * 1024) {
+        setConvertError('Uploaded PDF/image must be under 8 MB.');
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const resultStr = String(reader.result || '');
+        const base64 = resultStr.includes(',') ? resultStr.split(',')[1] : resultStr;
+        setUploadedFile({ name: file.name, mimeType: file.type, base64 });
+      };
+      reader.readAsDataURL(file);
+    } else {
+      setConvertError('Please upload a TXT, CSV, JSON, MD, PDF, PNG, or JPEG file.');
+    }
+  };
+
+  const handleConvertQuestions = async () => {
+    if (!rawQuestionText.trim() && !uploadedFile?.base64) {
+      setConvertError('Paste exam questions or upload a question file first.');
+      return;
+    }
+
+    setConverting(true);
+    setConvertError(null);
+    setConvertNotice(null);
+
+    try {
+      const idToken = await getApiToken();
+      if (!idToken) {
+        setConvertError('Session expired. Please sign in again.');
+        setConverting(false);
+        return;
+      }
+
+      const response = await fetch('/api/convert-questions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          text: rawQuestionText,
+          fileBase64: uploadedFile?.base64,
+          mimeType: uploadedFile?.mimeType,
+          fileName: uploadedFile?.name,
+          subject: examSubject,
+          classId: examClassId,
+          questionMode,
+        }),
+      });
+
+      const data = (await response.json()) as {
+        questions?: DraftQuestion[];
+        method?: string;
+        error?: string;
+      };
+
+      if (!response.ok || !data.questions) {
+        setConvertError(data.error || 'Could not convert questions from the provided content.');
+        setConverting(false);
+        return;
+      }
+
+      setDraftQuestions(data.questions);
+      setConvertNotice(
+        `Converted ${data.questions.length} questions into CBT format. Review, adjust answer keys if needed, and publish.`
+      );
+    } catch (err) {
+      setConvertError(err instanceof Error ? err.message : 'Network error during conversion.');
+    } finally {
+      setConverting(false);
+    }
+  };
+
+  const handleSaveOrPublishExam = async (status: 'draft' | 'published') => {
+    if (!examTitle.trim()) {
+      setConvertError('Enter an Examination Title before saving.');
+      return;
+    }
+    if (draftQuestions.length === 0) {
+      setConvertError('Convert or add at least 1 question before saving the CBT exam.');
+      return;
+    }
+    for (let i = 0; i < draftQuestions.length; i++) {
+      const q = draftQuestions[i];
+      if (!q.prompt.trim()) {
+        setConvertError(`Question ${i + 1} must have a question prompt.`);
+        return;
+      }
+      if (q.questionType === 'fill_in_gap') {
+        const cleanAccepted = (q.acceptedAnswers || []).map((a) => a.trim()).filter(Boolean);
+        if (cleanAccepted.length === 0) {
+          setConvertError(`Fill-in-the-Gap Question ${i + 1} must have at least one accepted answer.`);
+          return;
+        }
+      } else {
+        if (q.options.length !== 4 || q.options.some((o) => !o.trim())) {
+          setConvertError(`Objective Question ${i + 1} must have all 4 options filled in.`);
+          return;
+        }
+      }
+    }
+
+    setSavingExam(true);
+    setConvertError(null);
+
+    try {
+      const examId = sanitizeId(`exam_${examClassId}_${examSubject}_${Date.now()}`);
+      const examRef = doc(db, 'exams', examId);
+
+      const batch = writeBatch(db);
+      batch.set(examRef, {
+        title: examTitle.trim().slice(0, 160),
+        subject: examSubject.trim().slice(0, 80),
+        classId: examClassId,
+        term: examTerm.trim().slice(0, 60) || 'First Term 2026',
+        instructions: instructions.trim().slice(0, 1000),
+        durationMinutes: Math.max(5, Math.min(240, Number(durationMinutes) || 40)),
+        totalMarks: 70,
+        questionCount: draftQuestions.length,
+        status,
+        teacherId: profile.uid,
+        teacherName: profile.displayName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      draftQuestions.forEach((q, idx) => {
+        const qId = sanitizeId(`q_${idx + 1}`);
+        const qRef = doc(db, 'exams', examId, 'questions', qId);
+        const isGap = q.questionType === 'fill_in_gap';
+        const cleanAccepted = (q.acceptedAnswers || [])
+          .map((a) => a.trim().slice(0, 300))
+          .filter(Boolean)
+          .slice(0, 10);
+
+        batch.set(qRef, {
+          examId,
+          teacherId: profile.uid,
+          examStatus: status,
+          orderIndex: idx,
+          questionType: q.questionType,
+          prompt: q.prompt.trim().slice(0, 2000),
+          options: isGap ? [] : q.options.slice(0, 4).map((o) => o.trim().slice(0, 500)),
+          correctIndex: isGap ? -1 : q.correctIndex,
+          acceptedAnswers: isGap ? cleanAccepted : [],
+          explanation: (q.explanation || '').trim().slice(0, 1000),
+          createdAt: serverTimestamp(),
+        });
+      });
+
+      await batch.commit();
+
+      setExamTitle('');
+      setRawQuestionText('');
+      setUploadedFile(null);
+      setDraftQuestions([]);
+      setConvertNotice(null);
+      setActiveTab('exams');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'exams');
+    } finally {
+      setSavingExam(false);
+    }
+  };
+
+  const handleToggleExamStatus = async (exam: Exam, nextStatus: 'draft' | 'published' | 'closed') => {
+    try {
+      const qSnap = await getDocs(collection(db, 'exams', exam.id, 'questions'));
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'exams', exam.id), {
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+      qSnap.docs.forEach((qd) => {
+        batch.update(qd.ref, { examStatus: nextStatus });
+      });
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `exams/${exam.id}`);
+    }
+  };
+
+  const handleDeleteExam = async (exam: Exam) => {
+    try {
+      const qSnap = await getDocs(collection(db, 'exams', exam.id, 'questions'));
+      const batch = writeBatch(db);
+      qSnap.docs.forEach((qd) => batch.delete(qd.ref));
+      await batch.commit();
+      await deleteDoc(doc(db, 'exams', exam.id));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `exams/${exam.id}`);
+    }
+  };
+
+  // --- Broadsheet Merged Rows (Roster + Recorded Broadsheets + Linked CBT Attempts) ---
+  const mergedBroadsheetRows = useMemo<LinkedAcademicRecordRow[]>(() => {
+    const classRosters = rosters.filter((r) => r.classId === bsClassId);
+    const subjectEntries = broadsheets.filter(
+      (b) => b.classId === bsClassId && b.subject === bsSubject
+    );
+    const subjectAttempts = attempts.filter(
+      (a) => a.classId === bsClassId && a.subject === bsSubject
+    );
+
+    const byStudentKey = new Map<string, LinkedAcademicRecordRow>();
+    const uidToKey = new Map<string, string>();
+    const adNoToKey = new Map<string, string>();
+    const nameToKey = new Map<string, string>();
+
+    for (const r of classRosters) {
+      const entryId = buildBroadsheetId(bsClassId, bsSubject, r.id);
+      byStudentKey.set(r.id, {
+        entryId,
+        studentKey: r.id,
+        studentUid: r.linkedUid || '',
+        admissionNo: r.admissionNo,
+        studentName: r.fullName,
+        examScore: 0,
+        testScore: 0,
+        totalScore: 0,
+        examRecordedAuto: false,
+        examId: '',
+        lastAttemptId: '',
+        teacherId: profile.uid,
+        testRemarks: '',
+        testGradedByAi: false,
+        existsInDb: false,
+        linkedSourceLabel: 'Class Roster (New Record)',
+      });
+      if (r.linkedUid) uidToKey.set(r.linkedUid, r.id);
+      if (r.admissionNo) adNoToKey.set(r.admissionNo.trim().toLowerCase(), r.id);
+      if (r.fullName) nameToKey.set(r.fullName.trim().toLowerCase(), r.id);
+    }
+
+    for (const b of subjectEntries) {
+      const normAdNo = (b.admissionNo || '').trim().toLowerCase();
+      const normName = (b.studentName || '').trim().toLowerCase();
+      const matchedKey = byStudentKey.has(b.studentKey)
+        ? b.studentKey
+        : (b.studentUid && uidToKey.get(b.studentUid)) ||
+          (normAdNo ? adNoToKey.get(normAdNo) : undefined) ||
+          (normName ? nameToKey.get(normName) : undefined);
+
+      if (matchedKey && matchedKey !== b.studentKey) {
+        byStudentKey.delete(matchedKey);
+      }
+
+      const mergedRow: LinkedAcademicRecordRow = {
+        entryId: b.id,
+        studentKey: b.studentKey,
+        studentUid: b.studentUid,
+        admissionNo: b.admissionNo,
+        studentName: b.studentName,
+        examScore: roundScore(b.examScore),
+        testScore: roundScore(b.testScore),
+        totalScore: roundScore(b.examScore + b.testScore),
+        examRecordedAuto: b.examRecordedAuto,
+        examId: b.examId,
+        lastAttemptId: b.lastAttemptId,
+        teacherId: b.teacherId,
+        testRemarks: b.testRemarks || '',
+        testGradedByAi: Boolean(b.testGradedByAi),
+        existsInDb: true,
+        linkedSourceLabel:
+          b.lastAttemptId || b.examRecordedAuto ? 'Broadsheet + CBT Attempt' : 'Broadsheet Record',
+        existingEntry: b,
+      };
+
+      byStudentKey.set(b.studentKey, mergedRow);
+      if (b.studentUid) uidToKey.set(b.studentUid, b.studentKey);
+      if (normAdNo) adNoToKey.set(normAdNo, b.studentKey);
+      if (normName) nameToKey.set(normName, b.studentKey);
+    }
+
+    for (const att of subjectAttempts) {
+      const normAdNo = (att.admissionNo || '').trim().toLowerCase();
+      const normName = (att.studentName || '').trim().toLowerCase();
+      const matchedKey = byStudentKey.has(att.studentUid)
+        ? att.studentUid
+        : uidToKey.get(att.studentUid) ||
+          (normAdNo ? adNoToKey.get(normAdNo) : undefined) ||
+          (normName ? nameToKey.get(normName) : undefined);
+
+      if (matchedKey) {
+        const existing = byStudentKey.get(matchedKey);
+        if (existing) {
+          const examScore = existing.existsInDb
+            ? existing.examScore
+            : roundScore(Math.max(existing.examScore, att.examScore));
+          byStudentKey.set(matchedKey, {
+            ...existing,
+            studentUid: existing.studentUid || att.studentUid,
+            examScore,
+            totalScore: roundScore(examScore + existing.testScore),
+            examRecordedAuto: true,
+            examId: existing.examId || att.examId,
+            lastAttemptId: existing.lastAttemptId || att.id,
+            linkedSourceLabel: existing.existsInDb
+              ? 'Broadsheet + CBT Attempt'
+              : 'CBT Attempt Linked',
+            linkedAttempt: att,
+          });
+        }
+      } else {
+        const entryId = buildBroadsheetId(bsClassId, bsSubject, att.studentUid);
+        byStudentKey.set(att.studentUid, {
+          entryId,
+          studentKey: att.studentUid,
+          studentUid: att.studentUid,
+          admissionNo: att.admissionNo || '',
+          studentName: att.studentName,
+          examScore: roundScore(att.examScore),
+          testScore: 0,
+          totalScore: roundScore(att.examScore),
+          examRecordedAuto: true,
+          examId: att.examId,
+          lastAttemptId: att.id,
+          teacherId: att.teacherId,
+          testRemarks: '',
+          testGradedByAi: false,
+          existsInDb: false,
+          linkedSourceLabel: 'CBT Attempt Linked',
+          linkedAttempt: att,
+        });
+        uidToKey.set(att.studentUid, att.studentUid);
+        if (normAdNo) adNoToKey.set(normAdNo, att.studentUid);
+        if (normName) nameToKey.set(normName, att.studentUid);
+      }
+    }
+
+    // Apply live unsaved testScore & remark edits for preview
+    for (const [key, row] of byStudentKey.entries()) {
+      const pendingScore = testScoreEdits[key];
+      const pendingRemark = testRemarkEdits[key];
+      if (pendingScore !== undefined || pendingRemark !== undefined) {
+        const nextTest =
+          pendingScore !== undefined && pendingScore !== ''
+            ? Math.max(0, Math.min(30, roundScore(Number(pendingScore) || 0)))
+            : row.testScore;
+        byStudentKey.set(key, {
+          ...row,
+          testScore: nextTest,
+          totalScore: roundScore(row.examScore + nextTest),
+          testRemarks: pendingRemark !== undefined ? pendingRemark : row.testRemarks,
+        });
+      }
+    }
+
+    return Array.from(byStudentKey.values()).sort(
+      (a, b) => b.totalScore - a.totalScore || a.studentName.localeCompare(b.studentName)
+    );
+  }, [rosters, broadsheets, attempts, bsClassId, bsSubject, testScoreEdits, testRemarkEdits, profile.uid]);
+
+  const handleSaveTestScores = async () => {
+    const editedKeys = Object.keys(testScoreEdits);
+    if (editedKeys.length === 0) return;
+
+    setSavingBroadsheet(true);
+    setBsStatusMsg(null);
+
+    try {
+      const batch = writeBatch(db);
+      let count = 0;
+
+      for (const row of mergedBroadsheetRows) {
+        if (testScoreEdits[row.studentKey] === undefined) continue;
+        const parsed = Number(testScoreEdits[row.studentKey]);
+        if (Number.isNaN(parsed) || parsed < 0 || parsed > 30) {
+          setBsStatusMsg('Test scores must be valid numbers between 0 and 30.');
+          setSavingBroadsheet(false);
+          return;
+        }
+        const testVal = roundScore(parsed);
+        const totalVal = roundScore(row.examScore + testVal);
+        const remarkVal = (
+          testRemarkEdits[row.studentKey] !== undefined
+            ? testRemarkEdits[row.studentKey]
+            : row.testRemarks
+        )
+          .trim()
+          .slice(0, 500);
+        const ref = doc(db, 'broadsheets', row.entryId);
+
+        if (row.existsInDb) {
+          batch.update(ref, {
+            testScore: testVal,
+            totalScore: totalVal,
+            grade: computeGrade(totalVal),
+            testRemarks: remarkVal,
+            testGradedByAi: row.testGradedByAi,
+            updatedBy: profile.uid,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(ref, {
+            classId: bsClassId,
+            subject: bsSubject,
+            term: 'First Term 2026',
+            studentKey: row.studentKey,
+            studentUid: row.studentUid || '',
+            studentName: row.studentName,
+            admissionNo: row.admissionNo,
+            teacherId: profile.uid,
+            examId: row.examId || '',
+            lastAttemptId: row.lastAttemptId || '',
+            examScore: row.examScore,
+            testScore: testVal,
+            totalScore: totalVal,
+            grade: computeGrade(totalVal),
+            examRecordedAuto: row.examRecordedAuto,
+            testRemarks: remarkVal,
+            testGradedByAi: row.testGradedByAi,
+            updatedBy: profile.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        count++;
+      }
+
+      if (count > 0) {
+        await batch.commit();
+        setTestScoreEdits({});
+        setTestRemarkEdits({});
+        setBsStatusMsg(`Saved ${count} test score(s) to the ${bsClassId} ${bsSubject} broadsheet.`);
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'broadsheets');
+    } finally {
+      setSavingBroadsheet(false);
+    }
+  };
+
+  const enrollStudentToRoster = async (nameRaw: string) => {
+    const name = nameRaw.trim();
+    if (!name) return;
+
+    setAddingRoster(true);
+    setBsStatusMsg(null);
+    try {
+      const normalizedKey = sanitizeId(name.toLowerCase());
+      const rosterId = buildRosterId(bsClassId, `name_${normalizedKey}`);
+      await setDoc(doc(db, 'rosters', rosterId), {
+        admissionNo: '',
+        fullName: name.slice(0, 100),
+        classId: bsClassId,
+        linkedUid: sanitizeId(`stu_${normalizedKey}`),
+        isActive: true,
+        createdBy: profile.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setBsStatusMsg(`Added ${name} to ${bsClassId} class roster.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'rosters');
+    } finally {
+      setAddingRoster(false);
+    }
+  };
+
+  const handleAddStudentToRoster = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newStudentName.trim()) return;
+    await enrollStudentToRoster(newStudentName);
+    setNewStudentName('');
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 flex">
+      {/* Sidebar */}
+      <aside className="no-print hidden md:flex w-64 bg-white border-r border-slate-200 flex-col justify-between p-5 shrink-0">
+        <div>
+          <div className="pb-5 mb-5 border-b border-slate-100">
+            <span className="font-display text-lg font-bold text-slate-900 tracking-tight">
+              Meridian CBT
+            </span>
+            <p className="text-xs text-slate-500 mt-1">
+              Teacher Workbench
+            </p>
+          </div>
+
+          <nav className="space-y-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab('exams')}
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'exams'
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <BookOpenCheck className="w-4 h-4 shrink-0" />
+              <span>My CBT Exams</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedMonitorExamId(null);
+                setActiveTab('monitor');
+              }}
+              className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'monitor'
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <span className="flex items-center gap-3">
+                <Activity className="w-4 h-4 shrink-0" />
+                <span>Exam Dashboard</span>
+              </span>
+              {activeLiveSessionsCount > 0 && (
+                <span className="font-mono text-xs font-semibold tabular-nums text-blue-700">
+                  {activeLiveSessionsCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('converter')}
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'converter'
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <FileUp className="w-4 h-4 shrink-0" />
+              <span>Upload & Convert</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('test_scores')}
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'test_scores'
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <ClipboardCheck className="w-4 h-4 shrink-0" />
+              <span>Test Scores & AI</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('broadsheets')}
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'broadsheets'
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <FileSpreadsheet className="w-4 h-4 shrink-0" />
+              <span>Class Broadsheets</span>
+            </button>
+          </nav>
+        </div>
+
+        <div className="pt-4 border-t border-slate-100 space-y-2">
+          {onSwitchToAdmin && (
+            <button
+              type="button"
+              onClick={onSwitchToAdmin}
+              className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <Shield className="w-4 h-4 shrink-0" />
+              <span>Return to Admin Console</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onSignOut}
+            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap"
+          >
+            <LogOut className="w-4 h-4 shrink-0" />
+            <span>Sign Out</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <div className="flex-1 flex flex-col min-w-0">
+        <header className="no-print bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between gap-6">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="text-sm font-semibold text-slate-900 truncate">
+              {profile.displayName}
+            </span>
+            <span className="text-xs text-slate-400" aria-hidden="true">·</span>
+            <span className="text-xs text-slate-600 truncate">
+              {profile.identifier || 'Faculty'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedMonitorExamId(null);
+                setActiveTab('monitor');
+              }}
+              className="md:hidden px-3 py-2 text-xs font-medium bg-slate-100 text-slate-800 rounded-lg whitespace-nowrap shrink-0"
+            >
+              Live Monitor
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('converter')}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              New CBT Exam
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('test_scores')}
+              className="md:hidden px-3 py-2 text-xs font-medium bg-slate-100 text-slate-800 rounded-lg whitespace-nowrap shrink-0"
+            >
+              Test & AI
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('broadsheets')}
+              className="md:hidden px-3 py-2 text-xs font-medium bg-slate-100 text-slate-800 rounded-lg whitespace-nowrap shrink-0"
+            >
+              Broadsheets
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-6 sm:p-8 max-w-6xl w-full mx-auto">
+          {activeTab === 'exams' && (
+            <div className="space-y-6">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-slate-900">
+                  Teacher CBT Examinations
+                </h1>
+                <p className="text-sm text-slate-600 mt-1">
+                  Manage your converted CBT papers. All submitted exams automatically score out of 70 marks and sync to class broadsheets.
+                </p>
+              </div>
+
+              {/* Metrics Strip */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <p className="text-xs font-medium text-slate-500">Created CBT Exams</p>
+                  <p className="font-mono text-2xl font-bold text-slate-900 mt-1 tabular-nums">
+                    {exams.length}
+                  </p>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <p className="text-xs font-medium text-slate-500">Published Papers</p>
+                  <p className="font-mono text-2xl font-bold text-emerald-700 mt-1 tabular-nums">
+                    {exams.filter((e) => e.status === 'published').length}
+                  </p>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <p className="text-xs font-medium text-slate-500">Auto-Graded Submissions</p>
+                  <p className="font-mono text-2xl font-bold text-blue-700 mt-1 tabular-nums">
+                    {attempts.length}
+                  </p>
+                </div>
+              </div>
+
+              {loading ? (
+                <div className="bg-white border border-slate-200 rounded-xl p-8 text-sm text-slate-500">
+                  Loading examinations...
+                </div>
+              ) : exams.length === 0 ? (
+                <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-3">
+                  <FileUp className="w-8 h-8 text-slate-400 mx-auto" />
+                  <h2 className="font-display text-base font-semibold text-slate-900">
+                    No CBT Exams Created Yet
+                  </h2>
+                  <p className="text-sm text-slate-500 max-w-md mx-auto">
+                    Upload a question sheet (TXT, CSV, JSON, PDF, or photo) or paste questions to convert them into a live CBT exam automatically.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('converter')}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
+                  >
+                    Upload & Convert Questions
+                  </button>
+                </div>
+              ) : (
+                <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm text-left">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                        <tr>
+                          <th className="py-3.5 px-5">Examination Title</th>
+                          <th className="py-3.5 px-4">Class</th>
+                          <th className="py-3.5 px-4 text-right">Questions</th>
+                          <th className="py-3.5 px-4 text-right">Duration</th>
+                          <th className="py-3.5 px-4">State</th>
+                          <th className="py-3.5 px-5 text-right">Controls</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 tabular-nums">
+                        {exams.map((exam) => (
+                          <tr key={exam.id} className="hover:bg-slate-50/70">
+                            <td className="py-4 px-5">
+                              <p className="font-semibold text-slate-900">{exam.title}</p>
+                              <p className="text-xs text-slate-500 mt-0.5">
+                                {exam.subject} · {exam.term} · Created {formatTimestamp(exam.createdAt)}
+                              </p>
+                            </td>
+                            <td className="py-4 px-4 font-mono text-xs text-slate-700">
+                              {exam.classId}
+                            </td>
+                            <td className="py-4 px-4 text-right font-mono text-slate-700">
+                              {exam.questionCount}
+                            </td>
+                            <td className="py-4 px-4 text-right font-mono text-slate-700">
+                              {exam.durationMinutes} min
+                            </td>
+                            <td className="py-4 px-4">
+                              {exam.status === 'published' ? (
+                                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700">
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  Published
+                                </span>
+                              ) : exam.status === 'closed' ? (
+                                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600">
+                                  <Lock className="w-3.5 h-3.5" />
+                                  Closed
+                                </span>
+                              ) : (
+                                <span className="text-xs font-semibold text-amber-700">
+                                  Draft
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-4 px-5 text-right">
+                              <div className="inline-flex items-center gap-2">
+                                {exam.status === 'draft' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleExamStatus(exam, 'published')}
+                                    className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg whitespace-nowrap shrink-0"
+                                  >
+                                    Publish
+                                  </button>
+                                )}
+                                {exam.status === 'published' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleExamStatus(exam, 'closed')}
+                                    className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0"
+                                  >
+                                    Close
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedMonitorExamId(exam.id);
+                                    setActiveTab('monitor');
+                                  }}
+                                  className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                                >
+                                  Monitor
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setBsClassId(exam.classId);
+                                    setBsSubject(exam.subject);
+                                    setActiveTab('test_scores');
+                                  }}
+                                  className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg whitespace-nowrap shrink-0"
+                                >
+                                  Test Scores
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setBsClassId(exam.classId);
+                                    setBsSubject(exam.subject);
+                                    setActiveTab('broadsheets');
+                                  }}
+                                  className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                                >
+                                  Broadsheet
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteExam(exam)}
+                                  title="Delete exam"
+                                  className="p-1.5 text-slate-400 hover:text-red-600 rounded-lg"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'monitor' && (
+            <ExamDashboard
+              profile={profile}
+              exams={exams}
+              attempts={attempts}
+              rosters={rosters}
+              examSessions={examSessions}
+              initialExamId={selectedMonitorExamId}
+              onNavigateToConverter={() => setActiveTab('converter')}
+              onNavigateToBroadsheet={(classId, subject) => {
+                setBsClassId(classId);
+                setBsSubject(subject);
+                setActiveTab('broadsheets');
+              }}
+            />
+          )}
+
+          {activeTab === 'test_scores' && (
+            <TestScoreGradingPanel
+              profile={profile}
+              classList={classList}
+              selectedClassId={bsClassId}
+              selectedSubject={bsSubject}
+              onChangeClassId={setBsClassId}
+              onChangeSubject={setBsSubject}
+              getApiToken={getApiToken}
+              attempts={attempts}
+              mergedRows={mergedBroadsheetRows}
+              testScoreEdits={testScoreEdits}
+              testRemarkEdits={testRemarkEdits}
+              onEditTestScore={(studentKey, val) =>
+                setTestScoreEdits((prev) => ({ ...prev, [studentKey]: val }))
+              }
+              onEditTestRemark={(studentKey, val) =>
+                setTestRemarkEdits((prev) => ({ ...prev, [studentKey]: val }))
+              }
+              onClearEdits={(keys) => {
+                if (!keys) {
+                  setTestScoreEdits({});
+                  setTestRemarkEdits({});
+                } else {
+                  setTestScoreEdits((prev) => {
+                    const next = { ...prev };
+                    keys.forEach((k) => delete next[k]);
+                    return next;
+                  });
+                  setTestRemarkEdits((prev) => {
+                    const next = { ...prev };
+                    keys.forEach((k) => delete next[k]);
+                    return next;
+                  });
+                }
+              }}
+              onAddStudentToRoster={enrollStudentToRoster}
+              addingRoster={addingRoster}
+            />
+          )}
+
+          {activeTab === 'converter' && (
+            <div className="space-y-6">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-slate-900">
+                  Upload Questions & Auto-Convert to CBT Exam
+                </h1>
+                <p className="text-sm text-slate-600 mt-1">
+                  Upload a question paper (TXT, CSV, JSON, PDF, or photo) or paste raw text. Questions are automatically converted into a 70-mark CBT examination.
+                </p>
+              </div>
+
+              {convertError && (
+                <div className="p-4 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700 flex items-center gap-2.5">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{convertError}</span>
+                </div>
+              )}
+
+              {convertNotice && (
+                <div className="p-4 rounded-lg bg-emerald-50 border border-emerald-200 text-sm text-emerald-800 flex items-center gap-2.5">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{convertNotice}</span>
+                </div>
+              )}
+
+              {/* Exam Details Form */}
+              <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+                <h2 className="font-display text-base font-semibold text-slate-900">
+                  01. Examination Settings (70 Marks CBT Weight)
+                </h2>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Exam Title
+                    </label>
+                    <input
+                      type="text"
+                      value={examTitle}
+                      onChange={(e) => setExamTitle(e.target.value)}
+                      placeholder="e.g., First Term Mathematics CBT"
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Class
+                    </label>
+                    <select
+                      value={examClassId}
+                      onChange={(e) => {
+                        const code = e.target.value;
+                        setExamClassId(code);
+                        const cls = classList.find((c) => c.code === code);
+                        if (cls?.subjects[0]) setExamSubject(cls.subjects[0]);
+                      }}
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    >
+                      {classList.map((c) => (
+                        <option key={c.code} value={c.code}>
+                          {c.code} — {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Subject
+                    </label>
+                    <select
+                      value={examSubject}
+                      onChange={(e) => setExamSubject(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    >
+                      {converterSubjects.map((subj) => (
+                        <option key={subj} value={subj}>
+                          {subj}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Academic Term
+                    </label>
+                    <input
+                      type="text"
+                      value={examTerm}
+                      onChange={(e) => setExamTerm(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Duration (Minutes)
+                    </label>
+                    <input
+                      type="number"
+                      min={5}
+                      max={240}
+                      value={durationMinutes}
+                      onChange={(e) => setDurationMinutes(Number(e.target.value))}
+                      className="w-full px-3.5 py-2.5 text-sm font-mono border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Candidate Instructions
+                    </label>
+                    <input
+                      type="text"
+                      value={instructions}
+                      onChange={(e) => setInstructions(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                </div>
+              </section>
+
+              {/* Source Upload & Text Paste */}
+              <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-slate-900">
+                      02. Upload Question Document or Paste Text
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Supports Objective (OBJ) and Fill-in-the-Gap questions from TXT, CSV, JSON, PDF, PNG, or JPEG files.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={questionMode}
+                      onChange={(e) =>
+                        setQuestionMode(e.target.value as 'mixed' | 'obj' | 'fill_in_gap')
+                      }
+                      aria-label="Question format conversion mode"
+                      className="px-3 py-2 text-xs font-medium border border-slate-300 rounded-lg bg-white text-slate-700"
+                    >
+                      <option value="mixed">Auto-Detect (OBJ & Fill-in-the-Gap)</option>
+                      <option value="fill_in_gap">Fill-in-the-Gap Only</option>
+                      <option value="obj">Objective (OBJ) Only</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRawQuestionText(SAMPLE_QUESTION_SHEET);
+                        setUploadedFile(null);
+                        if (!examTitle.trim()) setExamTitle(`${examClassId} ${examSubject} CBT Examination`);
+                      }}
+                      className="px-3.5 py-2 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      Load Sample Sheet
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                  <div className="lg:col-span-4 border-2 border-dashed border-slate-300 rounded-xl p-6 flex flex-col items-center justify-center text-center bg-slate-50/70">
+                    <Upload className="w-7 h-7 text-blue-700 mb-2.5" />
+                    <p className="text-sm font-semibold text-slate-900">
+                      Upload Question File
+                    </p>
+                    <p className="text-xs text-slate-500 mt-1 mb-4">
+                      PDF, Image, TXT, CSV, or JSON
+                    </p>
+                    <label className="cursor-pointer px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap">
+                      Choose File
+                      <input
+                        type="file"
+                        accept=".txt,.md,.csv,.json,.pdf,.png,.jpg,.jpeg,.webp"
+                        onChange={handleFileUpload}
+                        className="hidden"
+                      />
+                    </label>
+                    {uploadedFile && (
+                      <p className="mt-3 text-xs font-medium text-emerald-700 truncate max-w-full">
+                        Attached: {uploadedFile.name}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="lg:col-span-8">
+                    <textarea
+                      rows={9}
+                      value={rawQuestionText}
+                      onChange={(e) => setRawQuestionText(e.target.value)}
+                      placeholder="Paste OBJ questions (A–D) or Fill-in-the-Gap questions (e.g. 'The capital of France is ____. Answer: Paris')..."
+                      className="w-full px-4 py-3 text-sm font-mono border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDraftQuestions((prev) => [
+                        ...prev,
+                        {
+                          questionType: 'fill_in_gap',
+                          prompt: '',
+                          options: [],
+                          correctIndex: -1,
+                          acceptedAnswers: [''],
+                          explanation: '',
+                        },
+                      ])
+                    }
+                    className="px-4 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    + Add Fill-in-the-Gap
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDraftQuestions((prev) => [
+                        ...prev,
+                        {
+                          questionType: 'obj',
+                          prompt: '',
+                          options: ['', '', '', ''],
+                          correctIndex: 0,
+                          acceptedAnswers: [],
+                          explanation: '',
+                        },
+                      ])
+                    }
+                    className="px-4 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    + Add OBJ Question
+                  </button>
+                  <button
+                    type="button"
+                    disabled={converting}
+                    onClick={handleConvertQuestions}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    {converting ? 'Converting to CBT...' : 'Auto-Convert to CBT Exam'}
+                  </button>
+                </div>
+              </section>
+
+              {/* Stage 3: Converted Questions Editor */}
+              {draftQuestions.length > 0 && (
+                <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-4">
+                    <div>
+                      <h2 className="font-display text-base font-semibold text-slate-900">
+                        03. Converted CBT Question Bank ({draftQuestions.length} Questions)
+                      </h2>
+                      <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                        Each question is worth {(70 / draftQuestions.length).toFixed(2)} marks toward the 70-mark CBT Exam.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        disabled={savingExam}
+                        onClick={() => handleSaveOrPublishExam('draft')}
+                        className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0"
+                      >
+                        Save as Draft
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingExam}
+                        onClick={() => handleSaveOrPublishExam('published')}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        {savingExam ? 'Publishing...' : 'Publish CBT Exam'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-5">
+                    {draftQuestions.map((q, qIdx) => (
+                      <div
+                        key={qIdx}
+                        className="p-5 border border-slate-200 rounded-xl space-y-3 bg-slate-50/40"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-4">
+                          <div className="flex items-center gap-3">
+                            <span className="font-mono text-xs font-bold text-slate-700">
+                              Question {qIdx + 1}
+                            </span>
+                            <select
+                              value={q.questionType}
+                              onChange={(e) => {
+                                const nextType = e.target.value as 'obj' | 'fill_in_gap';
+                                const next = [...draftQuestions];
+                                if (nextType === 'fill_in_gap') {
+                                  const existingAns =
+                                    q.acceptedAnswers[0] || q.options[q.correctIndex] || '';
+                                  next[qIdx] = {
+                                    ...q,
+                                    questionType: 'fill_in_gap',
+                                    options: [],
+                                    correctIndex: -1,
+                                    acceptedAnswers: existingAns ? [existingAns] : [''],
+                                  };
+                                } else {
+                                  next[qIdx] = {
+                                    ...q,
+                                    questionType: 'obj',
+                                    options:
+                                      q.options.length === 4
+                                        ? q.options
+                                        : [q.acceptedAnswers[0] || '', '', '', ''],
+                                    correctIndex: q.correctIndex >= 0 ? q.correctIndex : 0,
+                                    acceptedAnswers: [],
+                                  };
+                                }
+                                setDraftQuestions(next);
+                              }}
+                              className="px-2.5 py-1 text-xs font-medium border border-slate-300 rounded-md bg-white text-slate-800"
+                            >
+                              <option value="obj">Objective (OBJ)</option>
+                              <option value="fill_in_gap">Fill in the Gap</option>
+                            </select>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDraftQuestions((prev) => prev.filter((_, idx) => idx !== qIdx))
+                            }
+                            className="text-xs text-red-600 hover:underline font-medium"
+                          >
+                            Remove
+                          </button>
+                        </div>
+
+                        <input
+                          type="text"
+                          value={q.prompt}
+                          onChange={(e) => {
+                            const next = [...draftQuestions];
+                            next[qIdx] = { ...q, prompt: e.target.value };
+                            setDraftQuestions(next);
+                          }}
+                          placeholder={
+                            q.questionType === 'fill_in_gap'
+                              ? 'Question prompt with blank (e.g., The SI unit of force is ______.)'
+                              : 'Question prompt'
+                          }
+                          className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                        />
+
+                        {q.questionType === 'fill_in_gap' ? (
+                          <div>
+                            <label className="block text-xs font-medium text-slate-700 mb-1">
+                              Accepted Answer(s) — separate multiple accepted variants with commas (case-insensitive)
+                            </label>
+                            <input
+                              type="text"
+                              value={(q.acceptedAnswers || []).join(', ')}
+                              onChange={(e) => {
+                                const next = [...draftQuestions];
+                                next[qIdx] = {
+                                  ...q,
+                                  acceptedAnswers: e.target.value.split(',').map((s) => s.trimStart()),
+                                };
+                                setDraftQuestions(next);
+                              }}
+                              placeholder="e.g., Newton, N"
+                              className="w-full px-3.5 py-2 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+                            />
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            {q.options.map((opt, optIdx) => (
+                              <div key={optIdx} className="flex items-center gap-2">
+                                <input
+                                  type="radio"
+                                  name={`correct_${qIdx}`}
+                                  checked={q.correctIndex === optIdx}
+                                  onChange={() => {
+                                    const next = [...draftQuestions];
+                                    next[qIdx] = { ...q, correctIndex: optIdx };
+                                    setDraftQuestions(next);
+                                  }}
+                                  aria-label={`Mark option ${['A', 'B', 'C', 'D'][optIdx]} as correct`}
+                                  className="w-4 h-4 text-blue-700"
+                                />
+                                <span className="font-mono text-xs font-bold text-slate-600 w-5">
+                                  {['A', 'B', 'C', 'D'][optIdx]}.
+                                </span>
+                                <input
+                                  type="text"
+                                  value={opt}
+                                  onChange={(e) => {
+                                    const next = [...draftQuestions];
+                                    const opts = [...q.options];
+                                    opts[optIdx] = e.target.value;
+                                    next[qIdx] = { ...q, options: opts };
+                                    setDraftQuestions(next);
+                                  }}
+                                  placeholder={`Option ${['A', 'B', 'C', 'D'][optIdx]}`}
+                                  className="flex-1 px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <input
+                          type="text"
+                          value={q.explanation}
+                          onChange={(e) => {
+                            const next = [...draftQuestions];
+                            next[qIdx] = { ...q, explanation: e.target.value };
+                            setDraftQuestions(next);
+                          }}
+                          placeholder="Optional answer explanation"
+                          className="w-full px-3.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-700"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'broadsheets' && (
+            <div className="space-y-6">
+              <div className="no-print flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+                <div>
+                  <h1 className="font-display text-2xl font-bold text-slate-900">
+                    Class Broadsheet (70 Exam + 30 Test)
+                  </h1>
+                  <p className="text-sm text-slate-600 mt-1">
+                    CBT exam scores (/70) record automatically upon student submission. Enter Continuous Assessment test scores (/30) below.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('test_scores')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Test Scores & AI Grading
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadBroadsheetCsv(
+                        bsClassId,
+                        bsSubject,
+                        mergedBroadsheetRows.map((r) => ({
+                          id: r.entryId,
+                          classId: bsClassId,
+                          subject: bsSubject,
+                          term: 'First Term 2026',
+                          studentKey: r.studentKey,
+                          studentUid: r.studentUid,
+                          studentName: r.studentName,
+                          admissionNo: r.admissionNo,
+                          teacherId: r.teacherId,
+                          examId: r.examId,
+                          lastAttemptId: r.lastAttemptId,
+                          examScore: r.examScore,
+                          testScore: r.testScore,
+                          totalScore: r.totalScore,
+                          grade: computeGrade(r.totalScore),
+                          examRecordedAuto: r.examRecordedAuto,
+                          testRemarks: r.testRemarks,
+                          testGradedByAi: r.testGradedByAi,
+                          updatedBy: profile.uid,
+                        }))
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    Print Sheet
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingBroadsheet || Object.keys(testScoreEdits).length === 0}
+                    onClick={handleSaveTestScores}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    {savingBroadsheet ? 'Saving...' : 'Save Test Scores'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Filter Bar */}
+              <div className="no-print bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
+                <div className="flex flex-wrap items-center gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">
+                      Select Class
+                    </label>
+                    <select
+                      value={bsClassId}
+                      onChange={(e) => {
+                        const code = e.target.value;
+                        setBsClassId(code);
+                        const cls = classList.find((c) => c.code === code);
+                        if (cls?.subjects[0]) setBsSubject(cls.subjects[0]);
+                        setTestScoreEdits({});
+                        setTestRemarkEdits({});
+                      }}
+                      className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                    >
+                      {classList.map((c) => (
+                        <option key={c.code} value={c.code}>
+                          {c.code} — {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">
+                      Select Subject
+                    </label>
+                    <select
+                      value={bsSubject}
+                      onChange={(e) => {
+                        setBsSubject(e.target.value);
+                        setTestScoreEdits({});
+                      }}
+                      className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                    >
+                      {currentClassSubjects.map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <form onSubmit={handleAddStudentToRoster} className="flex flex-wrap items-end gap-2">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">
+                      Enroll Student to {bsClassId}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={newStudentName}
+                      onChange={(e) => setNewStudentName(e.target.value)}
+                      placeholder="Student full name"
+                      className="px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={addingRoster}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    Add to Class
+                  </button>
+                </form>
+              </div>
+
+              {bsStatusMsg && (
+                <div className="no-print p-3.5 rounded-lg bg-blue-50 border border-blue-200 text-xs sm:text-sm text-blue-800">
+                  {bsStatusMsg}
+                </div>
+              )}
+
+              {/* Printable Broadsheet Table */}
+              <div className="print-sheet bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+                  <div>
+                    <h2 className="font-display text-base font-bold text-slate-900">
+                      {bsClassId} · {bsSubject} Broadsheet
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Test (30 Marks) + Auto-Recorded CBT Exam (70 Marks) = 100 Marks
+                    </p>
+                  </div>
+                  <span className="text-xs font-mono text-slate-600 tabular-nums">
+                    {mergedBroadsheetRows.length} Student(s)
+                  </span>
+                </div>
+
+                {mergedBroadsheetRows.length === 0 ? (
+                  <div className="p-10 text-center text-sm text-slate-500">
+                    No students enrolled in {bsClassId} yet. Add a student above or wait for students to sign in and submit their CBT exam.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm text-left">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                        <tr>
+                          <th className="py-3 px-4 w-14">Pos.</th>
+                          <th className="py-3 px-4">Student Name</th>
+                          <th className="py-3 px-4 text-right">Test (/30)</th>
+                          <th className="py-3 px-4 text-right">Exam (/70 Auto)</th>
+                          <th className="py-3 px-4 text-right">Total (/100)</th>
+                          <th className="py-3 px-4 text-center">Grade</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 tabular-nums">
+                        {mergedBroadsheetRows.map((row, idx) => {
+                          const grade = computeGrade(row.totalScore);
+                          const inputVal =
+                            testScoreEdits[row.studentKey] !== undefined
+                              ? testScoreEdits[row.studentKey]
+                              : String(row.testScore);
+                          return (
+                            <tr key={row.studentKey} className="hover:bg-slate-50/70">
+                              <td className="py-3 px-4 font-mono text-xs text-slate-500">
+                                {idx + 1}
+                              </td>
+                              <td className="py-3 px-4 font-medium text-slate-900">
+                                {row.studentName}
+                              </td>
+                              <td className="py-3 px-4 text-right">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={30}
+                                  step={0.5}
+                                  value={inputVal}
+                                  onChange={(e) =>
+                                    setTestScoreEdits((prev) => ({
+                                      ...prev,
+                                      [row.studentKey]: e.target.value,
+                                    }))
+                                  }
+                                  className="no-print w-20 px-2.5 py-1 text-right font-mono text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                />
+                                <span className="hidden print-only font-mono">
+                                  {row.testScore.toFixed(1)}
+                                </span>
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-slate-700">
+                                <span>{row.examScore.toFixed(1)}</span>
+                                <span className="block text-[11px] font-sans text-slate-400">
+                                  {row.examRecordedAuto ? 'Auto CBT' : 'Pending'}
+                                </span>
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
+                                {row.totalScore.toFixed(1)}
+                              </td>
+                              <td className="py-3 px-4 text-center font-mono font-bold text-blue-700">
+                                {grade}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+};

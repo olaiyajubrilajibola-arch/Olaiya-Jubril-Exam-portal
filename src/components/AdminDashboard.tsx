@@ -1,0 +1,1133 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  onSnapshot,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  BookOpenCheck,
+  CheckCircle2,
+  Download,
+  FileSpreadsheet,
+  GraduationCap,
+  KeyRound,
+  LayoutDashboard,
+  LogOut,
+  Plus,
+  Printer,
+  Save,
+  School,
+  ShieldCheck,
+  Trash2,
+  Users,
+  XCircle,
+} from 'lucide-react';
+import { db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  AcademicClass,
+  BroadsheetEntry,
+  buildRosterId,
+  computeGrade,
+  Exam,
+  ExamAttempt,
+  RosterStudent,
+  roundScore,
+  sanitizeId,
+  StaffInvite,
+  TeacherRequest,
+  UserProfile,
+  UserRole,
+} from '../types';
+import {
+  DEFAULT_CLASSES,
+  downloadBroadsheetCsv,
+  formatTimestamp,
+  seedDefaultClasses,
+} from '../utils/schoolData';
+
+interface AdminDashboardProps {
+  profile: UserProfile;
+  availableClasses: AcademicClass[];
+  onSignOut: () => Promise<void>;
+  onSwitchWorkspace: (mode: 'admin' | 'teacher' | 'student') => void;
+}
+
+type AdminTab = 'overview' | 'classes' | 'users' | 'broadsheets';
+
+export const AdminDashboard: React.FC<AdminDashboardProps> = ({
+  profile,
+  availableClasses,
+  onSignOut,
+  onSwitchWorkspace,
+}) => {
+  const [activeTab, setActiveTab] = useState<AdminTab>('overview');
+  const [users, setUsers] = useState<UserProfile[]>([]);
+  const [invites, setInvites] = useState<StaffInvite[]>([]);
+  const [teacherRequests, setTeacherRequests] = useState<TeacherRequest[]>([]);
+  const [exams, setExams] = useState<Exam[]>([]);
+  const [attempts, setAttempts] = useState<ExamAttempt[]>([]);
+  const [broadsheets, setBroadsheets] = useState<BroadsheetEntry[]>([]);
+  const [rosters, setRosters] = useState<RosterStudent[]>([]);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  // Create Class State
+  const [newClassCode, setNewClassCode] = useState('');
+  const [newClassName, setNewClassName] = useState('');
+  const [newClassTerm, setNewClassTerm] = useState('First Term 2026');
+  const [newClassSubjects, setNewClassSubjects] = useState('Mathematics, English Language, Sciences');
+
+  // Staff Invite State
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteName, setInviteName] = useState('');
+  const [inviteStaffId, setInviteStaffId] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
+
+  // Roster Add State
+  const [rosterClassId, setRosterClassId] = useState('SS2');
+  const [rosterName, setRosterName] = useState('');
+  const [rosterAdNo, setRosterAdNo] = useState('');
+
+  // Master Broadsheet Filters & Edits
+  const [bsClassId, setBsClassId] = useState('SS2');
+  const [bsSubject, setBsSubject] = useState('Mathematics');
+  const [testEdits, setTestEdits] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    const unsubUsers = onSnapshot(
+      collection(db, 'users'),
+      (snap) => setUsers(snap.docs.map((d) => d.data() as UserProfile)),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'users')
+    );
+
+    const unsubInvites = onSnapshot(
+      collection(db, 'staffInvites'),
+      (snap) => setInvites(snap.docs.map((d) => d.data() as StaffInvite)),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'staffInvites')
+    );
+
+    const unsubReqs = onSnapshot(
+      collection(db, 'teacherRequests'),
+      (snap) => setTeacherRequests(snap.docs.map((d) => d.data() as TeacherRequest)),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'teacherRequests')
+    );
+
+    const unsubExams = onSnapshot(
+      collection(db, 'exams'),
+      (snap) => setExams(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Exam, 'id'>) }))),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'exams')
+    );
+
+    const unsubAttempts = onSnapshot(
+      collection(db, 'attempts'),
+      (snap) =>
+        setAttempts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) }))),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'attempts')
+    );
+
+    const unsubBroadsheets = onSnapshot(
+      collection(db, 'broadsheets'),
+      (snap) =>
+        setBroadsheets(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<BroadsheetEntry, 'id'>) }))
+        ),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'broadsheets')
+    );
+
+    const unsubRosters = onSnapshot(
+      collection(db, 'rosters'),
+      (snap) =>
+        setRosters(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<RosterStudent, 'id'>) }))
+        ),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'rosters')
+    );
+
+    return () => {
+      unsubUsers();
+      unsubInvites();
+      unsubReqs();
+      unsubExams();
+      unsubAttempts();
+      unsubBroadsheets();
+      unsubRosters();
+    };
+  }, []);
+
+  const classList = useMemo(
+    () =>
+      availableClasses.length > 0
+        ? availableClasses
+        : DEFAULT_CLASSES.map((c) => ({ ...c, isActive: true, createdBy: profile.uid })),
+    [availableClasses, profile.uid]
+  );
+
+  const selectedClassSubjects = useMemo(() => {
+    const found = classList.find((c) => c.code === bsClassId);
+    return found?.subjects || ['Mathematics', 'English Language'];
+  }, [classList, bsClassId]);
+
+  const filteredBroadsheets = useMemo(() => {
+    return broadsheets
+      .filter((b) => b.classId === bsClassId && b.subject === bsSubject)
+      .sort((a, b) => b.totalScore - a.totalScore);
+  }, [broadsheets, bsClassId, bsSubject]);
+
+  const pendingRequests = useMemo(
+    () => teacherRequests.filter((r) => r.status === 'pending'),
+    [teacherRequests]
+  );
+
+  const handleSeedDefaultClasses = async () => {
+    await seedDefaultClasses(profile.uid);
+    setStatusNotice('Initialized standard classes (JSS1–JSS3, SS1–SS3) and subjects.');
+  };
+
+  const handleCreateClass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = sanitizeId(newClassCode.toUpperCase());
+    if (code.length < 2 || !newClassName.trim()) return;
+    const subjects = newClassSubjects
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 20);
+    if (subjects.length === 0) return;
+
+    try {
+      await setDoc(doc(db, 'classes', code), {
+        code,
+        name: newClassName.trim().slice(0, 80),
+        term: newClassTerm.trim().slice(0, 60) || 'First Term 2026',
+        subjects,
+        isActive: true,
+        createdBy: profile.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setNewClassCode('');
+      setNewClassName('');
+      setStatusNotice(`Created class ${code}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `classes/${code}`);
+    }
+  };
+
+  const handleCreateStaffInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const email = inviteEmail.trim().toLowerCase();
+    const code = sanitizeId(
+      inviteCode.trim().toUpperCase() || `STAFF_${Date.now().toString().slice(-5)}`
+    );
+    if (!email || code.length < 4) return;
+
+    try {
+      await setDoc(doc(db, 'staffInvites', code), {
+        code,
+        email,
+        fullName: (inviteName.trim() || email.split('@')[0]).slice(0, 100),
+        staffId: (inviteStaffId.trim() || `TCH-${Date.now().toString().slice(-4)}`).slice(0, 40),
+        role: 'teacher',
+        isActive: true,
+        createdBy: profile.uid,
+        createdAt: serverTimestamp(),
+      });
+      setInviteEmail('');
+      setInviteName('');
+      setInviteStaffId('');
+      setInviteCode('');
+      setStatusNotice(`Issued Teacher Invite Code ${code} for ${email}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `staffInvites/${code}`);
+    }
+  };
+
+  const handleApproveTeacherRequest = async (req: TeacherRequest) => {
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'teacherRequests', req.uid), {
+        status: 'approved',
+        updatedAt: serverTimestamp(),
+      });
+
+      const existingUser = users.find((u) => u.uid === req.uid);
+      if (existingUser) {
+        batch.update(doc(db, 'users', req.uid), {
+          role: 'teacher',
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(doc(db, 'users', req.uid), {
+          uid: req.uid,
+          email: req.email,
+          displayName: req.displayName,
+          role: 'teacher',
+          classId: '',
+          identifier: `TCH-${req.uid.slice(0, 5).toUpperCase()}`,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      setStatusNotice(`Approved ${req.displayName} as a Teacher.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `teacherRequests/${req.uid}`);
+    }
+  };
+
+  const handleRejectTeacherRequest = async (req: TeacherRequest) => {
+    try {
+      await updateDoc(doc(db, 'teacherRequests', req.uid), {
+        status: 'rejected',
+        updatedAt: serverTimestamp(),
+      });
+      setStatusNotice(`Rejected teacher request from ${req.email}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `teacherRequests/${req.uid}`);
+    }
+  };
+
+  const handleChangeUserRole = async (user: UserProfile, nextRole: UserRole) => {
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'users', user.uid), {
+        role: nextRole,
+        updatedAt: serverTimestamp(),
+      });
+      if (nextRole === 'admin') {
+        batch.set(doc(db, 'admins', user.uid), {
+          uid: user.uid,
+          email: user.email,
+          grantedBy: profile.uid,
+          createdAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      setStatusNotice(`Updated ${user.displayName} role to ${nextRole}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
+    }
+  };
+
+  const handleAddRosterStudent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = rosterName.trim();
+    if (!cleanName) return;
+    const normalizedKey = sanitizeId(cleanName.toLowerCase());
+    const id = buildRosterId(rosterClassId, `name_${normalizedKey}`);
+    try {
+      await setDoc(doc(db, 'rosters', id), {
+        admissionNo: '',
+        fullName: cleanName.slice(0, 100),
+        classId: rosterClassId,
+        linkedUid: sanitizeId(`stu_${normalizedKey}`),
+        isActive: true,
+        createdBy: profile.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setRosterName('');
+      setRosterAdNo('');
+      setStatusNotice(`Enrolled ${cleanName} in ${rosterClassId}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `rosters/${id}`);
+    }
+  };
+
+  const handleSaveAdminTestEdits = async () => {
+    const keys = Object.keys(testEdits);
+    if (keys.length === 0) return;
+
+    try {
+      const batch = writeBatch(db);
+      for (const entry of filteredBroadsheets) {
+        if (testEdits[entry.id] === undefined) continue;
+        const val = Math.max(0, Math.min(30, roundScore(Number(testEdits[entry.id]) || 0)));
+        const total = roundScore(entry.examScore + val);
+        batch.update(doc(db, 'broadsheets', entry.id), {
+          testScore: val,
+          totalScore: total,
+          grade: computeGrade(total),
+          updatedBy: profile.uid,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      setTestEdits({});
+      setStatusNotice('Saved master broadsheet test scores.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, 'broadsheets');
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 flex">
+      {/* Sidebar */}
+      <aside className="no-print hidden md:flex w-64 bg-white border-r border-slate-200 flex-col justify-between p-5 shrink-0">
+        <div>
+          <div className="pb-5 mb-5 border-b border-slate-100">
+            <span className="font-display text-lg font-bold text-slate-900 tracking-tight">
+              Meridian CBT
+            </span>
+            <p className="text-xs text-slate-500 mt-1">
+              Administrator Console
+            </p>
+          </div>
+
+          <nav className="space-y-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab('overview')}
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'overview'
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <LayoutDashboard className="w-4 h-4 shrink-0" />
+              <span>School Overview</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('classes')}
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'classes'
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <School className="w-4 h-4 shrink-0" />
+              <span>Classes & Subjects</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('users')}
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'users'
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <Users className="w-4 h-4 shrink-0" />
+              <span>Users & Staff ({pendingRequests.length})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('broadsheets')}
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'broadsheets'
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <FileSpreadsheet className="w-4 h-4 shrink-0" />
+              <span>Master Broadsheets</span>
+            </button>
+          </nav>
+
+          <div className="mt-6 pt-5 border-t border-slate-100 space-y-1.5">
+            <p className="px-3.5 text-[11px] font-semibold text-slate-400">
+              Portal Switcher
+            </p>
+            <button
+              type="button"
+              onClick={() => onSwitchWorkspace('teacher')}
+              className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-lg whitespace-nowrap"
+            >
+              <BookOpenCheck className="w-4 h-4 text-blue-700 shrink-0" />
+              <span>Open Teacher Workbench</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onSwitchWorkspace('student')}
+              className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-lg whitespace-nowrap"
+            >
+              <GraduationCap className="w-4 h-4 text-blue-700 shrink-0" />
+              <span>Open Student Portal</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="pt-4 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={onSignOut}
+            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap"
+          >
+            <LogOut className="w-4 h-4 shrink-0" />
+            <span>Sign Out</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Viewport */}
+      <div className="flex-1 flex flex-col min-w-0">
+        <header className="no-print bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between gap-6">
+          <div className="flex items-center gap-3 min-w-0">
+            <ShieldCheck className="w-4 h-4 text-blue-700 shrink-0" />
+            <span className="text-sm font-semibold text-slate-900 truncate">
+              {profile.displayName}
+            </span>
+            <span className="text-xs text-slate-400" aria-hidden="true">·</span>
+            <span className="text-xs text-slate-600 truncate">{profile.email}</span>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onSwitchWorkspace('teacher')}
+              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap"
+            >
+              Teacher View
+            </button>
+            <button
+              type="button"
+              onClick={() => onSwitchWorkspace('student')}
+              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap"
+            >
+              Student View
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-6 sm:p-8 max-w-6xl w-full mx-auto space-y-6">
+          {statusNotice && (
+            <div className="no-print p-3.5 rounded-lg bg-blue-50 border border-blue-200 text-xs sm:text-sm text-blue-800 flex items-center justify-between gap-4">
+              <span>{statusNotice}</span>
+              <button
+                type="button"
+                onClick={() => setStatusNotice(null)}
+                className="text-xs font-semibold hover:underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {activeTab === 'overview' && (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h1 className="font-display text-2xl font-bold text-slate-900">
+                    School Examination Administration
+                  </h1>
+                  <p className="text-sm text-slate-600 mt-1">
+                    Monitor CBT examinations, staff authorization, class rosters, and 70/30 broadsheets across all classes.
+                  </p>
+                </div>
+                {availableClasses.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={handleSeedDefaultClasses}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-4 h-4" />
+                    Initialize JSS1–SS3 Classes
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 tabular-nums">
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <p className="text-xs font-medium text-slate-500">Active Classes</p>
+                  <p className="font-mono text-2xl font-bold text-slate-900 mt-1">
+                    {availableClasses.length}
+                  </p>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <p className="text-xs font-medium text-slate-500">Registered Users</p>
+                  <p className="font-mono text-2xl font-bold text-slate-900 mt-1">
+                    {users.length}
+                  </p>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <p className="text-xs font-medium text-slate-500">CBT Exams</p>
+                  <p className="font-mono text-2xl font-bold text-blue-700 mt-1">
+                    {exams.length}
+                  </p>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <p className="text-xs font-medium text-slate-500">Submitted Attempts</p>
+                  <p className="font-mono text-2xl font-bold text-emerald-700 mt-1">
+                    {attempts.length}
+                  </p>
+                </div>
+              </div>
+
+              <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-200">
+                  <h2 className="font-display text-base font-semibold text-slate-900">
+                    Recent CBT Submissions (Auto-Recorded /70)
+                  </h2>
+                </div>
+                {attempts.length === 0 ? (
+                  <div className="p-8 text-sm text-slate-500">
+                    No student CBT submissions recorded yet.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm text-left">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                        <tr>
+                          <th className="py-3 px-5">Student</th>
+                          <th className="py-3 px-4">Class</th>
+                          <th className="py-3 px-4">Subject</th>
+                          <th className="py-3 px-4 text-right">Correct</th>
+                          <th className="py-3 px-4 text-right">Exam (/70)</th>
+                          <th className="py-3 px-5 text-right">Date</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 tabular-nums">
+                        {attempts.slice(0, 15).map((att) => (
+                          <tr key={att.id}>
+                            <td className="py-3 px-5 font-medium text-slate-900">
+                              {att.studentName}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-xs text-slate-700">
+                              {att.classId}
+                            </td>
+                            <td className="py-3 px-4 text-slate-700">{att.subject}</td>
+                            <td className="py-3 px-4 text-right font-mono text-slate-600">
+                              {att.correctCount}/{att.totalQuestions}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono font-semibold text-blue-700">
+                              {att.examScore.toFixed(1)}
+                            </td>
+                            <td className="py-3 px-5 text-right text-xs text-slate-500">
+                              {formatTimestamp(att.submittedAt)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+
+          {activeTab === 'classes' && (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h1 className="font-display text-2xl font-bold text-slate-900">
+                    Academic Classes & Subjects
+                  </h1>
+                  <p className="text-sm text-slate-600 mt-1">
+                    Configure classes and subject offerings used across CBT exams and broadsheets.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleSeedDefaultClasses}
+                  className="px-4 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg whitespace-nowrap shrink-0"
+                >
+                  Seed Standard JSS1–SS3 Classes
+                </button>
+              </div>
+
+              <form
+                onSubmit={handleCreateClass}
+                className="bg-white border border-slate-200 rounded-xl p-6 grid grid-cols-1 sm:grid-cols-12 gap-4 items-end"
+              >
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Class Code
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={newClassCode}
+                    onChange={(e) => setNewClassCode(e.target.value)}
+                    placeholder="e.g. SS2A"
+                    className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Class Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={newClassName}
+                    onChange={(e) => setNewClassName(e.target.value)}
+                    placeholder="Senior Secondary 2A"
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Term
+                  </label>
+                  <input
+                    type="text"
+                    value={newClassTerm}
+                    onChange={(e) => setNewClassTerm(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Subjects (comma-separated)
+                  </label>
+                  <input
+                    type="text"
+                    value={newClassSubjects}
+                    onChange={(e) => setNewClassSubjects(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <button
+                    type="submit"
+                    className="w-full px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap"
+                  >
+                    Add Class
+                  </button>
+                </div>
+              </form>
+
+              <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <table className="w-full text-sm text-left">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                    <tr>
+                      <th className="py-3.5 px-5">Code</th>
+                      <th className="py-3.5 px-4">Class Name</th>
+                      <th className="py-3.5 px-4">Subjects</th>
+                      <th className="py-3.5 px-5 text-right">Remove</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {availableClasses.map((cls) => (
+                      <tr key={cls.code}>
+                        <td className="py-3.5 px-5 font-mono font-semibold text-slate-900">
+                          {cls.code}
+                        </td>
+                        <td className="py-3.5 px-4 text-slate-800">{cls.name}</td>
+                        <td className="py-3.5 px-4 text-xs text-slate-600">
+                          {cls.subjects.join(' · ')}
+                        </td>
+                        <td className="py-3.5 px-5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => deleteDoc(doc(db, 'classes', cls.code))}
+                            className="p-1.5 text-slate-400 hover:text-red-600 rounded-lg"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'users' && (
+            <div className="space-y-6">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-slate-900">
+                  Users, Teachers & Class Rosters
+                </h1>
+                <p className="text-sm text-slate-600 mt-1">
+                  Students and teachers log in directly by name without approval waits or registration numbers. Review active accounts and enroll students into classes below.
+                </p>
+              </div>
+
+              {/* Pending Teacher Requests */}
+              {pendingRequests.length > 0 && (
+                <section className="bg-white border border-amber-200 rounded-xl overflow-hidden">
+                  <div className="px-6 py-4 bg-amber-50 border-b border-amber-200">
+                    <h2 className="font-display text-sm font-semibold text-amber-900">
+                      Pending Teacher Access Requests ({pendingRequests.length})
+                    </h2>
+                  </div>
+                  <div className="divide-y divide-slate-200">
+                    {pendingRequests.map((req) => (
+                      <div key={req.uid} className="px-6 py-4 flex items-center justify-between gap-4">
+                        <div>
+                          <p className="text-sm font-semibold text-slate-900">{req.displayName}</p>
+                          <p className="text-xs text-slate-500">
+                            {req.email} · Dept: {req.department}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleApproveTeacherRequest(req)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            Approve Teacher
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRejectTeacherRequest(req)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-lg"
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            Reject
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {/* Issue Staff Invite Code */}
+              <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+                <div className="flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-blue-700" />
+                  <h2 className="font-display text-base font-semibold text-slate-900">
+                    Issue Teacher Staff Invite Code
+                  </h2>
+                </div>
+                <form
+                  onSubmit={handleCreateStaffInvite}
+                  className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end"
+                >
+                  <div className="sm:col-span-4">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Teacher Google Email
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={inviteEmail}
+                      onChange={(e) => setInviteEmail(e.target.value)}
+                      placeholder="teacher@school.edu"
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Full Name
+                    </label>
+                    <input
+                      type="text"
+                      value={inviteName}
+                      onChange={(e) => setInviteName(e.target.value)}
+                      placeholder="Mr. Adewale"
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Staff ID
+                    </label>
+                    <input
+                      type="text"
+                      value={inviteStaffId}
+                      onChange={(e) => setInviteStaffId(e.target.value)}
+                      placeholder="TCH-014"
+                      className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div className="sm:col-span-3 flex gap-2">
+                    <input
+                      type="text"
+                      value={inviteCode}
+                      onChange={(e) => setInviteCode(e.target.value)}
+                      placeholder="Code (auto)"
+                      className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                    />
+                    <button
+                      type="submit"
+                      className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap shrink-0"
+                    >
+                      Issue
+                    </button>
+                  </div>
+                </form>
+
+                {invites.length > 0 && (
+                  <div className="pt-2 border-t border-slate-100 text-xs text-slate-600 space-y-1.5">
+                    {invites.map((inv) => (
+                      <div key={inv.code} className="flex items-center justify-between py-1">
+                        <span>
+                          <span className="font-mono font-bold text-slate-900">{inv.code}</span> · {inv.email} · {inv.fullName}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => deleteDoc(doc(db, 'staffInvites', inv.code))}
+                          className="text-red-600 hover:underline"
+                        >
+                          Revoke
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Registered Users Table */}
+              <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-200">
+                  <h2 className="font-display text-base font-semibold text-slate-900">
+                    Registered Accounts ({users.length})
+                  </h2>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm text-left">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                      <tr>
+                        <th className="py-3 px-5">Name</th>
+                        <th className="py-3 px-4">Class / Type</th>
+                        <th className="py-3 px-5 text-right">Role</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {users.map((u) => (
+                        <tr key={u.uid}>
+                          <td className="py-3 px-5">
+                            <p className="font-medium text-slate-900">{u.displayName}</p>
+                            {u.email && <p className="text-xs text-slate-500">{u.email}</p>}
+                          </td>
+                          <td className="py-3 px-4 font-mono text-xs text-slate-600">
+                            {u.classId ? u.classId : u.email ? 'Google Admin' : 'Name-only portal'}
+                          </td>
+                          <td className="py-3 px-5 text-right">
+                            <select
+                              value={u.role}
+                              disabled={u.uid === profile.uid}
+                              onChange={(e) => handleChangeUserRole(u, e.target.value as UserRole)}
+                              className="px-2.5 py-1.5 text-xs font-medium border border-slate-300 rounded-lg bg-white disabled:opacity-60"
+                            >
+                              <option value="student">Student</option>
+                              <option value="teacher">Teacher</option>
+                              <option value="admin">Admin</option>
+                            </select>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              {/* Enroll Class Roster Student */}
+              <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+                <h2 className="font-display text-base font-semibold text-slate-900">
+                  Class Enrollment Roster ({rosters.length} Students)
+                </h2>
+                <form onSubmit={handleAddRosterStudent} className="flex flex-wrap gap-3 items-end">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Class</label>
+                    <select
+                      value={rosterClassId}
+                      onChange={(e) => setRosterClassId(e.target.value)}
+                      className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                    >
+                      {classList.map((c) => (
+                        <option key={c.code} value={c.code}>
+                          {c.code}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex-1 min-w-[180px]">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Student Name</label>
+                    <input
+                      type="text"
+                      required
+                      value={rosterName}
+                      onChange={(e) => setRosterName(e.target.value)}
+                      placeholder="Full Name"
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap"
+                  >
+                    Enroll Student
+                  </button>
+                </form>
+              </section>
+            </div>
+          )}
+
+          {activeTab === 'broadsheets' && (
+            <div className="space-y-6">
+              <div className="no-print flex flex-wrap items-end justify-between gap-4">
+                <div>
+                  <h1 className="font-display text-2xl font-bold text-slate-900">
+                    School Master Broadsheets
+                  </h1>
+                  <p className="text-sm text-slate-600 mt-1">
+                    Audit and print official 70 Exam + 30 Test class broadsheets across every class and subject.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => downloadBroadsheetCsv(bsClassId, bsSubject, filteredBroadsheets)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    Print Master Sheet
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Object.keys(testEdits).length === 0}
+                    onClick={handleSaveAdminTestEdits}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    Save Changes
+                  </button>
+                </div>
+              </div>
+
+              <div className="no-print bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-500 mb-1">Class</label>
+                  <select
+                    value={bsClassId}
+                    onChange={(e) => {
+                      const code = e.target.value;
+                      setBsClassId(code);
+                      const cls = classList.find((c) => c.code === code);
+                      if (cls?.subjects[0]) setBsSubject(cls.subjects[0]);
+                      setTestEdits({});
+                    }}
+                    className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    {classList.map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {c.code} — {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-500 mb-1">Subject</label>
+                  <select
+                    value={bsSubject}
+                    onChange={(e) => {
+                      setBsSubject(e.target.value);
+                      setTestEdits({});
+                    }}
+                    className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    {selectedClassSubjects.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="print-sheet bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+                  <div>
+                    <h2 className="font-display text-base font-bold text-slate-900">
+                      Master Broadsheet: {bsClassId} · {bsSubject}
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Test Score (30 Marks) + CBT Exam Score (70 Marks) = Total (100 Marks)
+                    </p>
+                  </div>
+                  <span className="font-mono text-xs text-slate-600 tabular-nums">
+                    {filteredBroadsheets.length} Record(s)
+                  </span>
+                </div>
+
+                {filteredBroadsheets.length === 0 ? (
+                  <div className="p-10 text-center text-sm text-slate-500">
+                    No broadsheet entries recorded for {bsClassId} {bsSubject} yet.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm text-left">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                        <tr>
+                          <th className="py-3 px-4">Pos.</th>
+                          <th className="py-3 px-4">Student Name</th>
+                          <th className="py-3 px-4 text-right">Test (/30)</th>
+                          <th className="py-3 px-4 text-right">Exam (/70)</th>
+                          <th className="py-3 px-4 text-right">Total (/100)</th>
+                          <th className="py-3 px-4 text-center">Grade</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 tabular-nums">
+                        {filteredBroadsheets.map((row, idx) => {
+                          const testVal =
+                            testEdits[row.id] !== undefined
+                              ? testEdits[row.id]
+                              : String(row.testScore);
+                          const numTest =
+                            testEdits[row.id] !== undefined
+                              ? Math.max(0, Math.min(30, roundScore(Number(testEdits[row.id]) || 0)))
+                              : row.testScore;
+                          const total = roundScore(row.examScore + numTest);
+                          return (
+                            <tr key={row.id}>
+                              <td className="py-3 px-4 font-mono text-xs text-slate-500">
+                                {idx + 1}
+                              </td>
+                              <td className="py-3 px-4 font-medium text-slate-900">
+                                {row.studentName}
+                              </td>
+                              <td className="py-3 px-4 text-right">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={30}
+                                  step={0.5}
+                                  value={testVal}
+                                  onChange={(e) =>
+                                    setTestEdits((prev) => ({
+                                      ...prev,
+                                      [row.id]: e.target.value,
+                                    }))
+                                  }
+                                  className="no-print w-20 px-2.5 py-1 text-right font-mono text-sm border border-slate-300 rounded-md"
+                                />
+                                <span className="hidden print-only font-mono">
+                                  {row.testScore.toFixed(1)}
+                                </span>
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-slate-700">
+                                {row.examScore.toFixed(1)}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
+                                {total.toFixed(1)}
+                              </td>
+                              <td className="py-3 px-4 text-center font-mono font-bold text-blue-700">
+                                {computeGrade(total)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+};
