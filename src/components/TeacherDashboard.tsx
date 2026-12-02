@@ -129,7 +129,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   useEffect(() => {
     const isAdmin = profile.role === 'admin';
     const examsQuery = isAdmin
-      ? collection(db, 'exams')
+      ? query(collection(db, 'exams'), where('status', 'in', ['draft', 'published', 'closed']))
       : query(collection(db, 'exams'), where('teacherId', '==', profile.uid));
 
     const unsubExams = onSnapshot(
@@ -142,7 +142,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     );
 
     const attemptsQuery = isAdmin
-      ? collection(db, 'attempts')
+      ? query(collection(db, 'attempts'), where('status', '==', 'submitted'))
       : query(collection(db, 'attempts'), where('teacherId', '==', profile.uid));
     const unsubAttempts = onSnapshot(
       attemptsQuery,
@@ -166,7 +166,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     );
 
     const broadsheetQuery = isAdmin
-      ? collection(db, 'broadsheets')
+      ? query(collection(db, 'broadsheets'), where('grade', 'in', ['A', 'B', 'C', 'D', 'E', 'F']))
       : query(collection(db, 'broadsheets'), where('teacherId', '==', profile.uid));
     const unsubBroadsheets = onSnapshot(
       broadsheetQuery,
@@ -179,7 +179,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     );
 
     const sessionsQuery = isAdmin
-      ? collection(db, 'examSessions')
+      ? query(
+          collection(db, 'examSessions'),
+          where('status', 'in', ['in_progress', 'submitted', 'closed_by_teacher'])
+        )
       : query(collection(db, 'examSessions'), where('teacherId', '==', profile.uid));
     const unsubSessions = onSnapshot(
       sessionsQuery,
@@ -403,7 +406,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   const handleToggleExamStatus = async (exam: Exam, nextStatus: 'draft' | 'published' | 'closed') => {
     try {
-      const qSnap = await getDocs(collection(db, 'exams', exam.id, 'questions'));
+      const qSnap = await getDocs(
+        query(collection(db, 'exams', exam.id, 'questions'), where('examId', '==', exam.id))
+      );
       const batch = writeBatch(db);
       batch.update(doc(db, 'exams', exam.id), {
         status: nextStatus,
@@ -420,7 +425,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   const handleDeleteExam = async (exam: Exam) => {
     try {
-      const qSnap = await getDocs(collection(db, 'exams', exam.id, 'questions'));
+      const qSnap = await getDocs(
+        query(collection(db, 'exams', exam.id, 'questions'), where('examId', '==', exam.id))
+      );
       const batch = writeBatch(db);
       qSnap.docs.forEach((qd) => batch.delete(qd.ref));
       await batch.commit();

@@ -1,4 +1,4 @@
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { AcademicClass, BroadsheetEntry } from '../types';
 
@@ -43,8 +43,11 @@ export const DEFAULT_CLASSES: Array<{ code: string; name: string; term: string; 
 
 export async function seedDefaultClasses(adminUid: string): Promise<void> {
   const batch = writeBatch(db);
+  let pending = 0;
   for (const cls of DEFAULT_CLASSES) {
     const ref = doc(db, 'classes', cls.code);
+    const snap = await getDoc(ref);
+    if (snap.exists()) continue;
     const payload: Omit<AcademicClass, 'createdAt' | 'updatedAt'> & {
       createdAt: unknown;
       updatedAt: unknown;
@@ -59,7 +62,9 @@ export async function seedDefaultClasses(adminUid: string): Promise<void> {
       updatedAt: serverTimestamp(),
     };
     batch.set(ref, payload);
+    pending += 1;
   }
+  if (pending === 0) return;
   try {
     await batch.commit();
   } catch (err) {

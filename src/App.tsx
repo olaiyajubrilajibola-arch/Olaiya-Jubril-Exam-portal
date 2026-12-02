@@ -4,12 +4,11 @@
  */
 
 import { useCallback, useEffect, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
+import { signOut } from 'firebase/auth';
 import {
   collection,
   doc,
   getDoc,
-  getDocs,
   onSnapshot,
   query,
   serverTimestamp,
@@ -21,14 +20,8 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginPortal } from './components/LoginPortal';
 import { StudentDashboard } from './components/StudentDashboard';
 import { TeacherDashboard } from './components/TeacherDashboard';
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from './firebase';
-import {
-  AcademicClass,
-  BOOTSTRAP_ADMIN_EMAIL,
-  UserProfile,
-  UserRole,
-} from './types';
-import { seedDefaultClasses } from './utils/schoolData';
+import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { AcademicClass, UserProfile, UserRole } from './types';
 
 const NAME_SESSION_STORAGE_KEY = 'meridian_name_session_v1';
 
@@ -100,7 +93,6 @@ function writeStoredNameSession(identity: StoredNameIdentity | null) {
 }
 
 function AppContent() {
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [sessionToken, setSessionToken] = useState<string | null>(null);
@@ -108,107 +100,75 @@ function AppContent() {
   const [availableClasses, setAvailableClasses] = useState<AcademicClass[]>([]);
   const [selectedPortal, setSelectedPortal] = useState<UserRole>('student');
   const [adminWorkspaceMode, setAdminWorkspaceMode] = useState<UserRole>('admin');
-  const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
-    const unsubAuth = onAuthStateChanged(auth, async (user) => {
-      setFirebaseUser(user);
-      setAuthError(null);
+    let active = true;
 
-      if (!user) {
-        // Restore any active name-only student/teacher session if no Google admin is signed in
-        const saved = readStoredNameSession();
-        if (saved) {
-          setLoadingProfile(true);
-          try {
-            const userRef = doc(db, 'users', saved.uid);
-            const snap = await getDoc(userRef);
-            if (snap.exists()) {
-              setProfile(snap.data() as UserProfile);
-            } else {
-              const restored: UserProfile = {
-                uid: saved.uid,
-                email: '',
-                displayName: saved.displayName,
-                role: saved.role,
-                classId: saved.classId || '',
-                identifier: '',
-              };
-              await setDoc(userRef, {
-                ...restored,
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              });
-              setProfile(restored);
-            }
-            const freshToken = await fetchNameSessionToken(saved);
-            setSessionToken(freshToken);
-          } catch (err) {
-            handleFirestoreError(err, OperationType.GET, `users/${saved.uid}`);
-          } finally {
-            setLoadingProfile(false);
-            setAuthReady(true);
-          }
-          return;
+    const initSession = async () => {
+      if (auth.currentUser) {
+        try {
+          await signOut(auth);
+        } catch {
+          // Ignore legacy auth cleanup errors
         }
+      }
 
-        setProfile(null);
-        setSessionToken(null);
-        setAuthReady(true);
+      const saved = readStoredNameSession();
+      if (!saved) {
+        if (active) setAuthReady(true);
         return;
       }
 
-      // Google-authenticated user (Admin Console)
-      setLoadingProfile(true);
+      if (active) setLoadingProfile(true);
       try {
-        const userRef = doc(db, 'users', user.uid);
+        const userRef = doc(db, 'users', saved.uid);
         const snap = await getDoc(userRef);
+        if (!active) return;
 
         if (snap.exists()) {
-          const loaded = snap.data() as UserProfile;
-          setProfile(loaded);
-
-          if (loaded.role === 'admin') {
-            const clsSnap = await getDocs(collection(db, 'classes'));
-            if (clsSnap.empty) {
-              await seedDefaultClasses(user.uid);
-            }
-          }
-        } else if (
-          user.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase() &&
-          user.emailVerified
-        ) {
-          const adminProfile: UserProfile = {
-            uid: user.uid,
-            email: user.email,
-            displayName: user.displayName || 'Portal Administrator',
-            role: 'admin',
-            classId: '',
-            identifier: 'ADM-001',
+          setProfile(snap.data() as UserProfile);
+        } else {
+          const restored: UserProfile = {
+            uid: saved.uid,
+            email: '',
+            displayName: saved.displayName,
+            role: saved.role,
+            classId: saved.classId || '',
+            identifier: '',
           };
           await setDoc(userRef, {
-            ...adminProfile,
+            ...restored,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
-          const clsSnap = await getDocs(collection(db, 'classes'));
-          if (clsSnap.empty) {
-            await seedDefaultClasses(user.uid);
-          }
-          setProfile(adminProfile);
-        } else {
-          setProfile(null);
+          if (active) setProfile(restored);
         }
+        const freshToken = await fetchNameSessionToken(saved);
+        if (active) setSessionToken(freshToken);
       } catch (err) {
-        handleFirestoreError(err, OperationType.GET, `users/${user.uid}`);
+        writeStoredNameSession(null);
+        if (active) {
+          setProfile(null);
+          setSessionToken(null);
+          setAuthError(
+            err instanceof Error
+              ? `Could not restore your session: ${err.message}`
+              : 'Could not restore your session. Please sign in again.'
+          );
+        }
       } finally {
-        setLoadingProfile(false);
-        setAuthReady(true);
+        if (active) {
+          setLoadingProfile(false);
+          setAuthReady(true);
+        }
       }
-    });
+    };
 
-    return () => unsubAuth();
+    void initSession();
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Subscribe to active classes for LoginPortal class dropdown and all dashboards
@@ -226,9 +186,9 @@ function AppContent() {
     return () => unsub();
   }, []);
 
-  // Listen to live profile updates for active user (Google Admin or Name-Only Session)
+  // Listen to live profile updates for the active portal user
   useEffect(() => {
-    const activeUid = firebaseUser?.uid || profile?.uid;
+    const activeUid = profile?.uid;
     if (!authReady || !activeUid) return;
     const unsub = onSnapshot(
       doc(db, 'users', activeUid),
@@ -237,29 +197,16 @@ function AppContent() {
           setProfile(snap.data() as UserProfile);
         }
       },
-      (err) => handleFirestoreError(err, OperationType.GET, `users/${activeUid}`)
+      () => {
+        // Ignore transient listener errors during sign-out transitions
+      }
     );
     return () => unsub();
-  }, [authReady, firebaseUser?.uid, profile?.uid]);
+  }, [authReady, profile?.uid]);
 
-  const handleGoogleSignIn = async (targetRole: UserRole) => {
-    setSelectedPortal(targetRole);
-    setSigningIn(true);
-    setAuthError(null);
-    try {
-      await signInWithPopup(auth, googleProvider);
-      setAdminWorkspaceMode('admin');
-    } catch (err) {
-      setAuthError(
-        err instanceof Error ? err.message : 'Google Sign-In was cancelled or failed.'
-      );
-    } finally {
-      setSigningIn(false);
-    }
-  };
-
-  const handleNameLoginSuccess = useCallback(
+  const handlePortalLoginSuccess = useCallback(
     (loggedInProfile: UserProfile, issuedToken: string | null) => {
+      setAuthError(null);
       if (loggedInProfile.role === 'student' || loggedInProfile.role === 'teacher') {
         writeStoredNameSession({
           uid: loggedInProfile.uid,
@@ -267,6 +214,8 @@ function AppContent() {
           role: loggedInProfile.role,
           classId: loggedInProfile.classId || '',
         });
+      } else {
+        writeStoredNameSession(null);
       }
       setSessionToken(issuedToken);
       setProfile(loggedInProfile);
@@ -286,9 +235,6 @@ function AppContent() {
   };
 
   const getApiToken = useCallback(async (): Promise<string | null> => {
-    if (auth.currentUser) {
-      return await auth.currentUser.getIdToken();
-    }
     if (sessionToken) {
       return sessionToken;
     }
@@ -306,6 +252,14 @@ function AppContent() {
     return null;
   }, [sessionToken, profile]);
 
+  const handleAdminCredentialsUpdated = useCallback(
+    (updatedProfile: UserProfile, nextToken: string) => {
+      setSessionToken(nextToken);
+      setProfile(updatedProfile);
+    },
+    []
+  );
+
   if (!authReady || loadingProfile) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
@@ -320,15 +274,11 @@ function AppContent() {
   if (!profile) {
     return (
       <LoginPortal
-        firebaseUser={firebaseUser}
         availableClasses={availableClasses}
         selectedPortal={selectedPortal}
         onSelectPortal={setSelectedPortal}
-        onGoogleSignIn={handleGoogleSignIn}
-        onSignOut={handleSignOut}
-        onProfileCreated={handleNameLoginSuccess}
+        onProfileCreated={handlePortalLoginSuccess}
         authError={authError}
-        signingIn={signingIn}
       />
     );
   }
@@ -358,6 +308,8 @@ function AppContent() {
       <AdminDashboard
         profile={profile}
         availableClasses={availableClasses}
+        getApiToken={getApiToken}
+        onCredentialsUpdated={handleAdminCredentialsUpdated}
         onSignOut={handleSignOut}
         onSwitchWorkspace={(mode) => setAdminWorkspaceMode(mode)}
       />

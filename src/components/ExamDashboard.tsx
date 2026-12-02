@@ -371,7 +371,9 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
     setActionError(null);
     setActionNotice(null);
     try {
-      const qSnap = await getDocs(collection(db, 'exams', exam.id, 'questions'));
+      const qSnap = await getDocs(
+        query(collection(db, 'exams', exam.id, 'questions'), where('examId', '==', exam.id))
+      );
       const batch = writeBatch(db);
       batch.update(doc(db, 'exams', exam.id), {
         status: nextStatus,

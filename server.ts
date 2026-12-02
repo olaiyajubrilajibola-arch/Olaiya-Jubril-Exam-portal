@@ -31,14 +31,98 @@ function loadFirebaseApiKey(): string {
 }
 
 const FIREBASE_WEB_API_KEY = loadFirebaseApiKey();
+void FIREBASE_WEB_API_KEY;
 const NAME_SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const NAME_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const ADMIN_DATA_DIR = path.resolve(__dirname, '.data');
+const ADMIN_CREDENTIAL_FILE = path.join(ADMIN_DATA_DIR, 'admin-account.json');
+const ADMIN_LOGIN_WINDOW_MS = 5 * 60 * 1000;
+const ADMIN_LOGIN_MAX_ATTEMPTS = 12;
+const adminLoginAttempts = new Map<string, { count: number; resetAt: number }>();
 
 interface NameSessionPayload {
   uid: string;
   displayName: string;
   role: 'student' | 'teacher';
   exp: number;
+}
+
+interface AdminSessionPayload {
+  uid: string;
+  username: string;
+  displayName: string;
+  role: 'admin';
+  exp: number;
+}
+
+interface StoredAdminCredential {
+  uid: string;
+  username: string;
+  displayName: string;
+  salt: string;
+  passwordHash: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function getEnvAdminOverride(): { username: string; password: string } | null {
+  const username = (process.env.ADMIN_USERNAME || '').trim();
+  const password = process.env.ADMIN_PASSWORD || '';
+  if (username.length >= 3 && password.length >= 1) {
+    return { username: username.toLowerCase(), password };
+  }
+  return null;
+}
+
+function readStoredAdminCredential(): StoredAdminCredential | null {
+  try {
+    if (!fs.existsSync(ADMIN_CREDENTIAL_FILE)) return null;
+    const raw = fs.readFileSync(ADMIN_CREDENTIAL_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<StoredAdminCredential>;
+    if (
+      typeof parsed.uid === 'string' &&
+      typeof parsed.username === 'string' &&
+      typeof parsed.displayName === 'string' &&
+      typeof parsed.salt === 'string' &&
+      typeof parsed.passwordHash === 'string'
+    ) {
+      return parsed as StoredAdminCredential;
+    }
+  } catch (err) {
+    console.error('Failed to read admin credential file:', err);
+  }
+  return null;
+}
+
+function writeStoredAdminCredential(record: StoredAdminCredential): void {
+  if (!fs.existsSync(ADMIN_DATA_DIR)) {
+    fs.mkdirSync(ADMIN_DATA_DIR, { recursive: true });
+  }
+  fs.writeFileSync(ADMIN_CREDENTIAL_FILE, JSON.stringify(record, null, 2), {
+    encoding: 'utf-8',
+    mode: 0o600,
+  });
+}
+
+function hashPasswordScrypt(password: string, salt: string): string {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+function verifyPasswordScrypt(password: string, salt: string, expectedHashHex: string): boolean {
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(expectedHashHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
 }
 
 function issueNameSessionToken(payload: Omit<NameSessionPayload, 'exp'>): string {
@@ -99,26 +183,63 @@ function verifyNameSessionToken(token: string): NameSessionPayload | null {
   }
 }
 
-async function verifyFirebaseIdToken(idToken: string): Promise<{ uid: string; email: string } | null> {
-  if (!idToken || !FIREBASE_WEB_API_KEY) return null;
+function issueAdminSessionToken(payload: Omit<AdminSessionPayload, 'exp' | 'role'>): string {
+  const fullPayload: AdminSessionPayload = {
+    ...payload,
+    role: 'admin',
+    exp: Date.now() + NAME_SESSION_TTL_MS,
+  };
+  const encoded = Buffer.from(JSON.stringify(fullPayload), 'utf-8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', NAME_SESSION_SECRET)
+    .update(encoded)
+    .digest('base64url');
+  return `adm1.${encoded}.${sig}`;
+}
+
+function verifyAdminSessionToken(token: string): AdminSessionPayload | null {
+  if (!token.startsWith('adm1.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const encoded = parts[1];
+  const sig = parts[2];
+  if (!encoded || !sig) return null;
+
   try {
-    const response = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken }),
-      }
-    );
-    if (!response.ok) return null;
-    const data = (await response.json()) as {
-      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
-    };
-    const user = data.users?.[0];
-    if (!user || !user.localId || !user.email || !user.emailVerified) {
+    const expectedSig = crypto
+      .createHmac('sha256', NAME_SESSION_SECRET)
+      .update(encoded)
+      .digest('base64url');
+    const actualBuf = Buffer.from(sig, 'utf-8');
+    const expectedBuf = Buffer.from(expectedSig, 'utf-8');
+    if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
       return null;
     }
-    return { uid: user.localId, email: user.email };
+
+    const decoded = JSON.parse(
+      Buffer.from(encoded, 'base64url').toString('utf-8')
+    ) as Partial<AdminSessionPayload>;
+    if (
+      typeof decoded.uid !== 'string' ||
+      !/^[a-zA-Z0-9_-]{3,128}$/.test(decoded.uid) ||
+      typeof decoded.username !== 'string' ||
+      decoded.username.length < 3 ||
+      typeof decoded.displayName !== 'string' ||
+      decoded.displayName.length < 1 ||
+      decoded.role !== 'admin' ||
+      typeof decoded.exp !== 'number' ||
+      decoded.exp < Date.now()
+    ) {
+      return null;
+    }
+
+    return {
+      uid: decoded.uid,
+      username: decoded.username,
+      displayName: decoded.displayName,
+      role: 'admin',
+      exp: decoded.exp,
+    };
   } catch {
     return null;
   }
@@ -130,15 +251,15 @@ async function verifyTeacherOrAdminCaller(
   const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   if (!token) return null;
 
+  const adminSession = verifyAdminSessionToken(token);
+  if (adminSession) {
+    return { uid: adminSession.uid, role: 'admin' };
+  }
+
   const nameSession = verifyNameSessionToken(token);
   if (nameSession) {
     if (nameSession.role !== 'teacher') return null;
     return { uid: nameSession.uid, role: 'teacher' };
-  }
-
-  const firebaseUser = await verifyFirebaseIdToken(token);
-  if (firebaseUser) {
-    return { uid: firebaseUser.uid, role: 'admin' };
   }
 
   return null;
@@ -305,6 +426,263 @@ async function startServer() {
 
     const token = issueNameSessionToken({ uid, displayName, role });
     res.json({ token });
+  });
+
+  app.get('/api/admin/auth/status', (_req, res) => {
+    const envOverride = getEnvAdminOverride();
+    const stored = readStoredAdminCredential();
+    res.json({
+      configured: Boolean(envOverride || stored),
+      envManaged: Boolean(envOverride),
+    });
+  });
+
+  app.post('/api/admin/auth/register', (req, res) => {
+    const envOverride = getEnvAdminOverride();
+    const existing = readStoredAdminCredential();
+    if (envOverride || existing) {
+      res.status(409).json({
+        error: 'An administrator account already exists. Please sign in with your username and password.',
+      });
+      return;
+    }
+
+    const body = req.body as {
+      username?: unknown;
+      password?: unknown;
+      displayName?: unknown;
+    };
+    const rawUsername = typeof body.username === 'string' ? body.username.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const rawDisplayName = typeof body.displayName === 'string' ? body.displayName.trim() : '';
+
+    if (!/^[a-zA-Z0-9_.-]{3,40}$/.test(rawUsername)) {
+      res.status(400).json({
+        error: 'Username must be 3–40 characters using letters, numbers, underscores, dots, or hyphens.',
+      });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({
+        error: 'Password must be between 6 and 128 characters.',
+      });
+      return;
+    }
+
+    const normalizedUsername = rawUsername.toLowerCase();
+    const displayName = (rawDisplayName || rawUsername).slice(0, 100);
+    const salt = crypto.randomBytes(16).toString('hex');
+    const passwordHash = hashPasswordScrypt(password, salt);
+    const nowIso = new Date().toISOString();
+
+    const record: StoredAdminCredential = {
+      uid: 'adm_primary',
+      username: normalizedUsername,
+      displayName,
+      salt,
+      passwordHash,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    writeStoredAdminCredential(record);
+
+    const token = issueAdminSessionToken({
+      uid: record.uid,
+      username: record.username,
+      displayName: record.displayName,
+    });
+    res.json({
+      token,
+      admin: {
+        uid: record.uid,
+        username: record.username,
+        displayName: record.displayName,
+        role: 'admin',
+      },
+    });
+  });
+
+  app.post('/api/admin/auth/login', (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const attempt = adminLoginAttempts.get(clientIp);
+    if (attempt && attempt.resetAt > now && attempt.count >= ADMIN_LOGIN_MAX_ATTEMPTS) {
+      res.status(429).json({
+        error: 'Too many failed administrator login attempts. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const body = req.body as {
+      username?: unknown;
+      password?: unknown;
+    };
+    const rawUsername = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!rawUsername || !password) {
+      res.status(400).json({ error: 'Enter both your administrator username and password.' });
+      return;
+    }
+
+    const envOverride = getEnvAdminOverride();
+    const stored = readStoredAdminCredential();
+
+    if (!envOverride && !stored) {
+      res.status(404).json({
+        error: 'No administrator account has been created yet. Create your username and password first.',
+      });
+      return;
+    }
+
+    let valid = false;
+    let uid = 'adm_primary';
+    let username = rawUsername;
+    let displayName = 'Portal Administrator';
+
+    if (envOverride) {
+      valid =
+        timingSafeEqualStrings(rawUsername, envOverride.username) &&
+        timingSafeEqualStrings(password, envOverride.password);
+      username = envOverride.username;
+      displayName = stored?.displayName || 'Portal Administrator';
+    } else if (stored) {
+      valid =
+        timingSafeEqualStrings(rawUsername, stored.username) &&
+        verifyPasswordScrypt(password, stored.salt, stored.passwordHash);
+      uid = stored.uid;
+      username = stored.username;
+      displayName = stored.displayName;
+    }
+
+    if (!valid) {
+      const nextCount = attempt && attempt.resetAt > now ? attempt.count + 1 : 1;
+      adminLoginAttempts.set(clientIp, {
+        count: nextCount,
+        resetAt: attempt && attempt.resetAt > now ? attempt.resetAt : now + ADMIN_LOGIN_WINDOW_MS,
+      });
+      res.status(401).json({ error: 'Invalid administrator username or password.' });
+      return;
+    }
+
+    adminLoginAttempts.delete(clientIp);
+    const token = issueAdminSessionToken({ uid, username, displayName });
+    res.json({
+      token,
+      admin: {
+        uid,
+        username,
+        displayName,
+        role: 'admin',
+      },
+    });
+  });
+
+  app.get('/api/admin/auth/me', (req, res) => {
+    const authHeader = req.headers.authorization;
+    const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const session = token ? verifyAdminSessionToken(token) : null;
+    if (!session) {
+      res.status(401).json({ error: 'Administrator session expired or invalid.' });
+      return;
+    }
+    res.json({
+      admin: {
+        uid: session.uid,
+        username: session.username,
+        displayName: session.displayName,
+        role: 'admin',
+      },
+    });
+  });
+
+  app.post('/api/admin/auth/change-credentials', (req, res) => {
+    const authHeader = req.headers.authorization;
+    const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const session = token ? verifyAdminSessionToken(token) : null;
+    if (!session) {
+      res.status(401).json({ error: 'Administrator authentication required.' });
+      return;
+    }
+
+    if (getEnvAdminOverride()) {
+      res.status(400).json({
+        error: 'Administrator credentials are currently managed via server environment variables.',
+      });
+      return;
+    }
+
+    const stored = readStoredAdminCredential();
+    if (!stored) {
+      res.status(404).json({ error: 'Administrator account record not found.' });
+      return;
+    }
+
+    const body = req.body as {
+      currentPassword?: unknown;
+      newUsername?: unknown;
+      newDisplayName?: unknown;
+      newPassword?: unknown;
+    };
+
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    if (!currentPassword || !verifyPasswordScrypt(currentPassword, stored.salt, stored.passwordHash)) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+
+    const nextUsernameRaw =
+      typeof body.newUsername === 'string' && body.newUsername.trim()
+        ? body.newUsername.trim()
+        : stored.username;
+    if (!/^[a-zA-Z0-9_.-]{3,40}$/.test(nextUsernameRaw)) {
+      res.status(400).json({
+        error: 'Username must be 3–40 characters using letters, numbers, underscores, dots, or hyphens.',
+      });
+      return;
+    }
+
+    const nextDisplayName =
+      typeof body.newDisplayName === 'string' && body.newDisplayName.trim()
+        ? body.newDisplayName.trim().slice(0, 100)
+        : stored.displayName;
+
+    let nextSalt = stored.salt;
+    let nextHash = stored.passwordHash;
+    if (typeof body.newPassword === 'string' && body.newPassword.length > 0) {
+      if (body.newPassword.length < 6 || body.newPassword.length > 128) {
+        res.status(400).json({ error: 'New password must be between 6 and 128 characters.' });
+        return;
+      }
+      nextSalt = crypto.randomBytes(16).toString('hex');
+      nextHash = hashPasswordScrypt(body.newPassword, nextSalt);
+    }
+
+    const updated: StoredAdminCredential = {
+      ...stored,
+      username: nextUsernameRaw.toLowerCase(),
+      displayName: nextDisplayName,
+      salt: nextSalt,
+      passwordHash: nextHash,
+      updatedAt: new Date().toISOString(),
+    };
+    writeStoredAdminCredential(updated);
+
+    const nextToken = issueAdminSessionToken({
+      uid: updated.uid,
+      username: updated.username,
+      displayName: updated.displayName,
+    });
+    res.json({
+      token: nextToken,
+      admin: {
+        uid: updated.uid,
+        username: updated.username,
+        displayName: updated.displayName,
+        role: 'admin',
+      },
+    });
   });
 
   app.post('/api/convert-questions', async (req, res) => {

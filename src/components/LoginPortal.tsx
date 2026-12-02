@@ -1,29 +1,40 @@
-import React, { useState } from 'react';
-import { User } from 'firebase/auth';
-import { doc, getDoc, serverTimestamp, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
-import { ArrowRight, BookOpenCheck, GraduationCap, ShieldCheck, UserCheck } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  doc,
+  getDoc,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  ArrowRight,
+  BookOpenCheck,
+  Eye,
+  EyeOff,
+  GraduationCap,
+  ShieldCheck,
+  UserCheck,
+  UserPlus,
+} from 'lucide-react';
 import { fetchNameSessionToken } from '../App';
 import { db } from '../firebase';
 import {
   AcademicClass,
-  BOOTSTRAP_ADMIN_EMAIL,
   buildRosterId,
+  PRIMARY_ADMIN_UID,
   sanitizeId,
   UserProfile,
   UserRole,
 } from '../types';
-import { DEFAULT_CLASSES } from '../utils/schoolData';
+import { DEFAULT_CLASSES, seedDefaultClasses } from '../utils/schoolData';
 
 interface LoginPortalProps {
-  firebaseUser: User | null;
   availableClasses: AcademicClass[];
   selectedPortal: UserRole;
   onSelectPortal: (role: UserRole) => void;
-  onGoogleSignIn: (targetRole: UserRole) => Promise<void>;
-  onSignOut: () => Promise<void>;
   onProfileCreated: (profile: UserProfile, sessionToken: string | null) => void;
   authError: string | null;
-  signingIn: boolean;
 }
 
 const PORTAL_DETAILS: Record<
@@ -31,7 +42,6 @@ const PORTAL_DETAILS: Record<
   {
     title: string;
     subtitle: string;
-    actionLabel: string;
     icon: React.ComponentType<{ className?: string }>;
     highlights: string[];
   }
@@ -39,7 +49,6 @@ const PORTAL_DETAILS: Record<
   student: {
     title: 'Student Examination Portal',
     subtitle: 'Enter your full name to access scheduled CBT exams, auto-graded 70-mark results, and printable term slips.',
-    actionLabel: 'Enter Student Portal',
     icon: GraduationCap,
     highlights: [
       'Log in immediately using your name only — no exam or registration number required',
@@ -50,7 +59,6 @@ const PORTAL_DETAILS: Record<
   teacher: {
     title: 'Teacher Examination Workbench',
     subtitle: 'Log in immediately with your name to upload questions, monitor live exams, and record 30% test scores.',
-    actionLabel: 'Enter Teacher Workbench',
     icon: BookOpenCheck,
     highlights: [
       'Direct name-only teacher access — no admin approval or linked account required',
@@ -60,27 +68,22 @@ const PORTAL_DETAILS: Record<
   },
   admin: {
     title: 'School Administration Console',
-    subtitle: 'Manage school classes, review registered staff and students, and audit master academic broadsheets.',
-    actionLabel: 'Continue as Administrator',
+    subtitle: 'Sign in with your administrator username and password to manage classes, student rosters, and master broadsheets.',
     icon: ShieldCheck,
     highlights: [
+      'Create your own administrator username and password for secure school management',
       'Configure school classes (JSS1–SS3) and subject allocations',
-      'Manage student class rosters and review portal users',
-      'Inspect and print school-wide 70/30 academic broadsheets',
+      'Inspect, audit, and print school-wide 70/30 academic broadsheets',
     ],
   },
 };
 
 export const LoginPortal: React.FC<LoginPortalProps> = ({
-  firebaseUser,
   availableClasses,
   selectedPortal,
   onSelectPortal,
-  onGoogleSignIn,
-  onSignOut,
   onProfileCreated,
   authError,
-  signingIn,
 }) => {
   const [imageFailed, setImageFailed] = useState(false);
   const [studentName, setStudentName] = useState('');
@@ -88,6 +91,34 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
   const [classId, setClassId] = useState(availableClasses[4]?.code || 'SS2');
   const [setupError, setSetupError] = useState<string | null>(null);
   const [savingSetup, setSavingSetup] = useState(false);
+
+  // Admin Username & Password State
+  const [adminConfigured, setAdminConfigured] = useState<boolean | null>(null);
+  const [adminUsername, setAdminUsername] = useState('');
+  const [adminDisplayName, setAdminDisplayName] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminConfirmPassword, setAdminConfirmPassword] = useState('');
+  const [showAdminPassword, setShowAdminPassword] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const loadAdminStatus = async () => {
+      try {
+        const res = await fetch('/api/admin/auth/status');
+        if (!res.ok) return;
+        const data = (await res.json()) as { configured?: boolean };
+        if (active) {
+          setAdminConfigured(Boolean(data.configured));
+        }
+      } catch {
+        if (active) setAdminConfigured(false);
+      }
+    };
+    void loadAdminStatus();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const classOptions =
     availableClasses.length > 0
@@ -97,15 +128,11 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
   const activeDetails = PORTAL_DETAILS[selectedPortal];
   const PortalIcon = activeDetails.icon;
 
-  const isBootstrapAdmin =
-    firebaseUser?.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase() &&
-    firebaseUser.emailVerified;
-
   const handleStudentNameLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = studentName.trim();
-    if (cleanName.length < 2) {
-      setSetupError('Please enter your full name (at least 2 characters).');
+    if (cleanName.replace(/[^a-zA-Z0-9]/g, '').length < 2) {
+      setSetupError('Please enter your full name (at least 2 letters or characters).');
       return;
     }
 
@@ -126,11 +153,13 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
           displayName: cleanName.slice(0, 100),
           classId: selectedClass || prev.classId || 'SS2',
         };
-        await updateDoc(userRef, {
-          displayName: profileData.displayName,
-          classId: profileData.classId,
-          updatedAt: serverTimestamp(),
-        });
+        if (prev.displayName !== profileData.displayName || prev.classId !== profileData.classId) {
+          await updateDoc(userRef, {
+            displayName: profileData.displayName,
+            classId: profileData.classId,
+            updatedAt: serverTimestamp(),
+          });
+        }
       } else {
         profileData = {
           uid: studentUid,
@@ -140,28 +169,28 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
           classId: selectedClass,
           identifier: '',
         };
+        await setDoc(userRef, {
+          ...profileData,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
 
+      try {
         const classSnap = await getDoc(doc(db, 'classes', selectedClass));
         if (classSnap.exists()) {
           const rosterId = buildRosterId(selectedClass, `name_${normalizedKey}`);
           const rosterRef = doc(db, 'rosters', rosterId);
           const rosterSnap = await getDoc(rosterRef);
-
-          const batch = writeBatch(db);
-          batch.set(userRef, {
-            ...profileData,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
           if (rosterSnap.exists()) {
-            batch.update(rosterRef, {
+            await updateDoc(rosterRef, {
               fullName: profileData.displayName,
               classId: selectedClass,
               linkedUid: studentUid,
               updatedAt: serverTimestamp(),
             });
           } else {
-            batch.set(rosterRef, {
+            await setDoc(rosterRef, {
               admissionNo: '',
               fullName: profileData.displayName,
               classId: selectedClass,
@@ -172,14 +201,9 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
               updatedAt: serverTimestamp(),
             });
           }
-          await batch.commit();
-        } else {
-          await setDoc(userRef, {
-            ...profileData,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
         }
+      } catch {
+        // Non-blocking: student can still enter portal and take exams
       }
 
       const token = await fetchNameSessionToken({
@@ -257,27 +281,156 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
     }
   };
 
-  const handleBootstrapAdminEntry = async () => {
-    if (!firebaseUser || !isBootstrapAdmin) return;
-    setSavingSetup(true);
-    setSetupError(null);
-    try {
-      const profileData: UserProfile = {
-        uid: firebaseUser.uid,
-        email: firebaseUser.email || BOOTSTRAP_ADMIN_EMAIL,
-        displayName: (firebaseUser.displayName || 'Portal Administrator').slice(0, 100),
-        role: 'admin',
-        classId: '',
-        identifier: 'ADM-001',
-      };
-      await setDoc(doc(db, 'users', firebaseUser.uid), {
+  const syncPrimaryAdminInFirestore = async (adminData: {
+    uid: string;
+    username: string;
+    displayName: string;
+  }): Promise<UserProfile> => {
+    const adminUid = PRIMARY_ADMIN_UID;
+    const userRef = doc(db, 'users', adminUid);
+    const grantRef = doc(db, 'admins', adminUid);
+
+    const [userSnap, grantSnap] = await Promise.all([getDoc(userRef), getDoc(grantRef)]);
+
+    const profileData: UserProfile = {
+      uid: adminUid,
+      email: '',
+      displayName: adminData.displayName.slice(0, 100) || 'Portal Administrator',
+      role: 'admin',
+      classId: '',
+      identifier: adminData.username.slice(0, 40),
+    };
+
+    if (!userSnap.exists() && !grantSnap.exists()) {
+      const batch = writeBatch(db);
+      batch.set(userRef, {
         ...profileData,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      onProfileCreated(profileData, null);
+      batch.set(grantRef, {
+        uid: adminUid,
+        email: '',
+        grantedBy: adminUid,
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+    } else if (userSnap.exists()) {
+      const prev = userSnap.data() as UserProfile;
+      if (prev.displayName !== profileData.displayName || prev.identifier !== profileData.identifier) {
+        await updateDoc(userRef, {
+          displayName: profileData.displayName,
+          identifier: profileData.identifier,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    try {
+      await seedDefaultClasses(adminUid);
+    } catch {
+      // Classes can still be initialized from AdminDashboard
+    }
+
+    return profileData;
+  };
+
+  const handleAdminCreateAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanUsername = adminUsername.trim();
+    if (!/^[a-zA-Z0-9_.-]{3,40}$/.test(cleanUsername)) {
+      setSetupError(
+        'Username must be 3–40 characters using letters, numbers, underscores, dots, or hyphens.'
+      );
+      return;
+    }
+    if (adminPassword.length < 6) {
+      setSetupError('Password must be at least 6 characters long.');
+      return;
+    }
+    if (adminPassword !== adminConfirmPassword) {
+      setSetupError('Passwords do not match. Please re-enter the same password.');
+      return;
+    }
+
+    setSavingSetup(true);
+    setSetupError(null);
+    try {
+      const res = await fetch('/api/admin/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: cleanUsername,
+          password: adminPassword,
+          displayName: adminDisplayName.trim() || cleanUsername,
+        }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        token?: string;
+        admin?: { uid: string; username: string; displayName: string };
+      };
+      if (!res.ok || !data.token || !data.admin) {
+        if (res.status === 409) {
+          setAdminConfigured(true);
+        }
+        setSetupError(data.error || 'Could not create administrator account.');
+        return;
+      }
+
+      const profileData = await syncPrimaryAdminInFirestore(data.admin);
+      setAdminConfigured(true);
+      setAdminPassword('');
+      setAdminConfirmPassword('');
+      onProfileCreated(profileData, data.token);
     } catch (err) {
-      setSetupError(err instanceof Error ? err.message : 'Unable to initialize administrator profile.');
+      setSetupError(
+        err instanceof Error ? err.message : 'Unable to create administrator account.'
+      );
+    } finally {
+      setSavingSetup(false);
+    }
+  };
+
+  const handleAdminLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanUsername = adminUsername.trim();
+    if (!cleanUsername || !adminPassword) {
+      setSetupError('Please enter both your administrator username and password.');
+      return;
+    }
+
+    setSavingSetup(true);
+    setSetupError(null);
+    try {
+      const res = await fetch('/api/admin/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: cleanUsername,
+          password: adminPassword,
+        }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        token?: string;
+        admin?: { uid: string; username: string; displayName: string };
+      };
+      if (!res.ok || !data.token || !data.admin) {
+        if (res.status === 404) {
+          setAdminConfigured(false);
+        }
+        setSetupError(data.error || 'Invalid administrator username or password.');
+        return;
+      }
+
+      const profileData = await syncPrimaryAdminInFirestore(data.admin);
+      setAdminPassword('');
+      onProfileCreated(profileData, data.token);
+    } catch (err) {
+      setSetupError(
+        err instanceof Error ? err.message : 'Unable to sign in to administrator console.'
+      );
     } finally {
       setSavingSetup(false);
     }
@@ -329,29 +482,22 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
             </button>
           </nav>
           <div className="shrink-0">
-            {firebaseUser ? (
-              <button
-                type="button"
-                onClick={onSignOut}
-                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
-              >
-                Sign Out
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => onSelectPortal('admin')}
-                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
-              >
-                Admin Login
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                onSelectPortal('admin');
+                setSetupError(null);
+              }}
+              className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              Admin Login
+            </button>
           </div>
         </div>
       </header>
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-6 py-10 grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-        {/* Left Column: Portal Selector & Direct Name-Only Login */}
+        {/* Left Column: Portal Selector & Auth Forms */}
         <section className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-8 flex flex-col justify-between">
           <div>
             <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg mb-8 w-full sm:w-fit">
@@ -389,7 +535,7 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
 
             {(authError || setupError) && (
               <div className="mb-6 p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs sm:text-sm text-red-700">
-                {authError || setupError}
+                {setupError || authError}
               </div>
             )}
 
@@ -502,64 +648,191 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
 
             {selectedPortal === 'admin' && (
               <div className="space-y-6">
-                {!firebaseUser ? (
-                  <>
-                    <ul className="space-y-2.5 text-sm text-slate-700 border-t border-b border-slate-100 py-4">
-                      {activeDetails.highlights.map((item) => (
-                        <li key={item} className="flex items-start gap-2.5">
-                          <UserCheck className="w-4 h-4 text-blue-700 mt-0.5 shrink-0" />
-                          <span>{item}</span>
-                        </li>
-                      ))}
-                    </ul>
+                <ul className="space-y-2.5 text-sm text-slate-700 border-t border-b border-slate-100 py-4">
+                  {activeDetails.highlights.map((item) => (
+                    <li key={item} className="flex items-start gap-2.5">
+                      <UserCheck className="w-4 h-4 text-blue-700 mt-0.5 shrink-0" />
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
 
-                    <button
-                      type="button"
-                      onClick={() => onGoogleSignIn('admin')}
-                      disabled={signingIn}
-                      className="w-full inline-flex items-center justify-center gap-3 px-5 py-3 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
-                    >
-                      <span>
-                        {signingIn
-                          ? 'Connecting with Google...'
-                          : `Sign in with Google — ${activeDetails.actionLabel}`}
-                      </span>
-                      <ArrowRight className="w-4 h-4" />
-                    </button>
-                  </>
-                ) : (
-                  <div className="border-t border-slate-100 pt-6 space-y-4">
-                    <div className="flex items-center justify-between gap-4 text-xs text-slate-500">
-                      <span>Signed in as {firebaseUser.email}</span>
-                      <button
-                        type="button"
-                        onClick={onSignOut}
-                        className="text-blue-700 hover:underline font-medium whitespace-nowrap shrink-0"
-                      >
-                        Switch Account
-                      </button>
+                {adminConfigured === null ? (
+                  <p className="text-sm text-slate-500">Checking administrator setup...</p>
+                ) : !adminConfigured ? (
+                  <form onSubmit={handleAdminCreateAccount} className="space-y-4">
+                    <div className="p-3.5 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-900">
+                      First-time setup: Create your administrator username and password to secure the School Administration Console.
                     </div>
 
-                    {isBootstrapAdmin ? (
-                      <div className="space-y-4">
-                        <p className="text-sm text-slate-700">
-                          Your verified administrator email is recognized. Initialize your Admin Console profile to manage classes and master broadsheets.
-                        </p>
+                    <div>
+                      <label
+                        htmlFor="admin-create-name"
+                        className="block text-xs font-medium text-slate-700 mb-1.5"
+                      >
+                        Administrator Name (Optional)
+                      </label>
+                      <input
+                        id="admin-create-name"
+                        type="text"
+                        value={adminDisplayName}
+                        onChange={(e) => setAdminDisplayName(e.target.value)}
+                        placeholder="e.g., Principal Ajibola"
+                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="admin-create-username"
+                        className="block text-xs font-medium text-slate-700 mb-1.5"
+                      >
+                        Username
+                      </label>
+                      <input
+                        id="admin-create-username"
+                        type="text"
+                        required
+                        autoComplete="username"
+                        value={adminUsername}
+                        onChange={(e) => setAdminUsername(e.target.value)}
+                        placeholder="Choose an admin username (e.g., school_admin)"
+                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label
+                          htmlFor="admin-create-password"
+                          className="block text-xs font-medium text-slate-700 mb-1.5"
+                        >
+                          Password (min 6 chars)
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="admin-create-password"
+                            type={showAdminPassword ? 'text' : 'password'}
+                            required
+                            minLength={6}
+                            autoComplete="new-password"
+                            value={adminPassword}
+                            onChange={(e) => setAdminPassword(e.target.value)}
+                            placeholder="Create password"
+                            className="w-full px-3.5 py-2.5 pr-10 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowAdminPassword((v) => !v)}
+                            aria-label={showAdminPassword ? 'Hide password' : 'Show password'}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                          >
+                            {showAdminPassword ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="admin-confirm-password"
+                          className="block text-xs font-medium text-slate-700 mb-1.5"
+                        >
+                          Confirm Password
+                        </label>
+                        <input
+                          id="admin-confirm-password"
+                          type={showAdminPassword ? 'text' : 'password'}
+                          required
+                          minLength={6}
+                          autoComplete="new-password"
+                          value={adminConfirmPassword}
+                          onChange={(e) => setAdminConfirmPassword(e.target.value)}
+                          placeholder="Confirm password"
+                          className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={savingSetup}
+                      className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                    >
+                      <UserPlus className="w-4 h-4" />
+                      <span>
+                        {savingSetup
+                          ? 'Creating Admin Account...'
+                          : 'Create Admin Account & Enter Console'}
+                      </span>
+                    </button>
+                  </form>
+                ) : (
+                  <form onSubmit={handleAdminLogin} className="space-y-4">
+                    <div>
+                      <label
+                        htmlFor="admin-login-username"
+                        className="block text-xs font-medium text-slate-700 mb-1.5"
+                      >
+                        Administrator Username
+                      </label>
+                      <input
+                        id="admin-login-username"
+                        type="text"
+                        required
+                        autoComplete="username"
+                        value={adminUsername}
+                        onChange={(e) => setAdminUsername(e.target.value)}
+                        placeholder="Enter your admin username"
+                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="admin-login-password"
+                        className="block text-xs font-medium text-slate-700 mb-1.5"
+                      >
+                        Password
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="admin-login-password"
+                          type={showAdminPassword ? 'text' : 'password'}
+                          required
+                          autoComplete="current-password"
+                          value={adminPassword}
+                          onChange={(e) => setAdminPassword(e.target.value)}
+                          placeholder="Enter your password"
+                          className="w-full px-3.5 py-2.5 pr-10 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
                         <button
                           type="button"
-                          onClick={handleBootstrapAdminEntry}
-                          disabled={savingSetup}
-                          className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors"
+                          onClick={() => setShowAdminPassword((v) => !v)}
+                          aria-label={showAdminPassword ? 'Hide password' : 'Show password'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
                         >
-                          {savingSetup ? 'Initializing Admin Console...' : 'Enter Admin Console'}
+                          {showAdminPassword ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
                         </button>
                       </div>
-                    ) : (
-                      <div className="p-4 rounded-lg bg-amber-50 border border-amber-200 text-sm text-amber-800">
-                        Administrator access requires an authorized admin account ({BOOTSTRAP_ADMIN_EMAIL} or an account granted admin privileges by an existing administrator).
-                      </div>
-                    )}
-                  </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={savingSetup}
+                      className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                    >
+                      <span>{savingSetup ? 'Signing In...' : 'Sign In to Admin Console'}</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                  </form>
                 )}
               </div>
             )}

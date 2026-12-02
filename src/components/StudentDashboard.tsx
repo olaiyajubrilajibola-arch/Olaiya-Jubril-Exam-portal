@@ -5,7 +5,6 @@ import {
   getDoc,
   getDocs,
   onSnapshot,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -546,18 +545,20 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     setRunnerNotice(null);
     try {
       const qSnap = await getDocs(
-        query(collection(db, 'exams', exam.id, 'questions'), orderBy('orderIndex', 'asc'))
+        query(collection(db, 'exams', exam.id, 'questions'), where('examId', '==', exam.id))
       );
-      const loadedQuestions = qSnap.docs.map((d) => {
-        const raw = d.data() as Omit<ExamQuestion, 'id'>;
-        return {
-          ...raw,
-          id: d.id,
-          questionType: raw.questionType || (raw.options && raw.options.length > 0 ? 'obj' : 'fill_in_gap'),
-          acceptedAnswers: raw.acceptedAnswers || [],
-          options: raw.options || [],
-        };
-      });
+      const loadedQuestions = qSnap.docs
+        .map((d) => {
+          const raw = d.data() as Omit<ExamQuestion, 'id'>;
+          return {
+            ...raw,
+            id: d.id,
+            questionType: raw.questionType || (raw.options && raw.options.length > 0 ? 'obj' : 'fill_in_gap'),
+            acceptedAnswers: raw.acceptedAnswers || [],
+            options: raw.options || [],
+          };
+        })
+        .sort((a, b) => (a.orderIndex ?? 0) - (b.orderIndex ?? 0));
 
       if (loadedQuestions.length === 0) {
         setExamError('This exam has no questions published yet. Contact your subject teacher.');
@@ -664,19 +665,24 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     setSelectedAttempt(attempt);
     try {
       const qSnap = await getDocs(
-        query(collection(db, 'exams', attempt.examId, 'questions'), orderBy('orderIndex', 'asc'))
+        query(
+          collection(db, 'exams', attempt.examId, 'questions'),
+          where('examId', '==', attempt.examId)
+        )
       );
       setSelectedQuestions(
-        qSnap.docs.map((d) => {
-          const raw = d.data() as Omit<ExamQuestion, 'id'>;
-          return {
-            ...raw,
-            id: d.id,
-            questionType: raw.questionType || (raw.options && raw.options.length > 0 ? 'obj' : 'fill_in_gap'),
-            acceptedAnswers: raw.acceptedAnswers || [],
-            options: raw.options || [],
-          };
-        })
+        qSnap.docs
+          .map((d) => {
+            const raw = d.data() as Omit<ExamQuestion, 'id'>;
+            return {
+              ...raw,
+              id: d.id,
+              questionType: raw.questionType || (raw.options && raw.options.length > 0 ? 'obj' : 'fill_in_gap'),
+              acceptedAnswers: raw.acceptedAnswers || [],
+              options: raw.options || [],
+            };
+          })
+          .sort((a, b) => (a.orderIndex ?? 0) - (b.orderIndex ?? 0))
       );
     } catch {
       setSelectedQuestions([]);

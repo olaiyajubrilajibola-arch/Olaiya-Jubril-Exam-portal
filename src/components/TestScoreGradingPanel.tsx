@@ -3,9 +3,9 @@ import {
   collection,
   doc,
   getDocs,
-  orderBy,
   query,
   serverTimestamp,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import {
@@ -521,13 +521,15 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
       const qSnap = await getDocs(
         query(
           collection(db, 'exams', activeCbtAttempt.examId, 'questions'),
-          orderBy('orderIndex', 'asc')
+          where('examId', '==', activeCbtAttempt.examId)
         )
       );
-      const questions = qSnap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<ExamQuestion, 'id'>),
-      }));
+      const questions = qSnap.docs
+        .map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<ExamQuestion, 'id'>),
+        }))
+        .sort((a, b) => (a.orderIndex ?? 0) - (b.orderIndex ?? 0));
       setAiCbtQuestions(questions);
 
       if (questions.length === 0) {
@@ -613,6 +615,7 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
       batch.update(doc(db, 'attempts', activeCbtAttempt.id), {
         examScore: nextExamScore,
         correctCount: nextCorrectCount,
+        updatedBy: profile.uid,
       });
 
       if (matchedBroadsheet?.existsInDb) {

@@ -64,7 +64,7 @@
         },
         "email": {
           "type": "string",
-          "format": "email",
+          "description": "Optional email address (empty string for username/password admin).",
           "maxLength": 150
         },
         "grantedBy": {
@@ -452,6 +452,12 @@
         "status": {
           "type": "string",
           "enum": ["submitted"]
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
         "submittedAt": {
           "type": "string",

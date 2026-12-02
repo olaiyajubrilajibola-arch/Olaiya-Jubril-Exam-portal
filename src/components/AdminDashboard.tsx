@@ -4,14 +4,15 @@ import {
   deleteDoc,
   doc,
   onSnapshot,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import {
   BookOpenCheck,
-  CheckCircle2,
   Download,
   FileSpreadsheet,
   GraduationCap,
@@ -25,7 +26,6 @@ import {
   ShieldCheck,
   Trash2,
   Users,
-  XCircle,
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
@@ -38,10 +38,7 @@ import {
   RosterStudent,
   roundScore,
   sanitizeId,
-  StaffInvite,
-  TeacherRequest,
   UserProfile,
-  UserRole,
 } from '../types';
 import {
   DEFAULT_CLASSES,
@@ -53,84 +50,90 @@ import {
 interface AdminDashboardProps {
   profile: UserProfile;
   availableClasses: AcademicClass[];
+  getApiToken: () => Promise<string | null>;
+  onCredentialsUpdated: (updatedProfile: UserProfile, nextToken: string) => void;
   onSignOut: () => Promise<void>;
   onSwitchWorkspace: (mode: 'admin' | 'teacher' | 'student') => void;
 }
 
-type AdminTab = 'overview' | 'classes' | 'users' | 'broadsheets';
+type AdminTab = 'overview' | 'classes' | 'users' | 'broadsheets' | 'account';
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   profile,
   availableClasses,
+  getApiToken,
+  onCredentialsUpdated,
   onSignOut,
   onSwitchWorkspace,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
-  const [users, setUsers] = useState<UserProfile[]>([]);
-  const [invites, setInvites] = useState<StaffInvite[]>([]);
-  const [teacherRequests, setTeacherRequests] = useState<TeacherRequest[]>([]);
+  const [students, setStudents] = useState<UserProfile[]>([]);
+  const [teachers, setTeachers] = useState<UserProfile[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
   const [attempts, setAttempts] = useState<ExamAttempt[]>([]);
   const [broadsheets, setBroadsheets] = useState<BroadsheetEntry[]>([]);
   const [rosters, setRosters] = useState<RosterStudent[]>([]);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [errorNotice, setErrorNotice] = useState<string | null>(null);
 
   // Create Class State
   const [newClassCode, setNewClassCode] = useState('');
   const [newClassName, setNewClassName] = useState('');
   const [newClassTerm, setNewClassTerm] = useState('First Term 2026');
-  const [newClassSubjects, setNewClassSubjects] = useState('Mathematics, English Language, Sciences');
-
-  // Staff Invite State
-  const [inviteEmail, setInviteEmail] = useState('');
-  const [inviteName, setInviteName] = useState('');
-  const [inviteStaffId, setInviteStaffId] = useState('');
-  const [inviteCode, setInviteCode] = useState('');
+  const [newClassSubjects, setNewClassSubjects] = useState(
+    'Mathematics, English Language, Sciences'
+  );
 
   // Roster Add State
   const [rosterClassId, setRosterClassId] = useState('SS2');
   const [rosterName, setRosterName] = useState('');
-  const [rosterAdNo, setRosterAdNo] = useState('');
 
   // Master Broadsheet Filters & Edits
   const [bsClassId, setBsClassId] = useState('SS2');
   const [bsSubject, setBsSubject] = useState('Mathematics');
   const [testEdits, setTestEdits] = useState<Record<string, string>>({});
 
+  // Admin Account Update State
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [nextUsername, setNextUsername] = useState(profile.identifier || '');
+  const [nextDisplayName, setNextDisplayName] = useState(profile.displayName || '');
+  const [nextPassword, setNextPassword] = useState('');
+  const [confirmNextPassword, setConfirmNextPassword] = useState('');
+  const [savingCredentials, setSavingCredentials] = useState(false);
+
   useEffect(() => {
-    const unsubUsers = onSnapshot(
-      collection(db, 'users'),
-      (snap) => setUsers(snap.docs.map((d) => d.data() as UserProfile)),
+    setNextUsername(profile.identifier || '');
+    setNextDisplayName(profile.displayName || '');
+  }, [profile.identifier, profile.displayName]);
+
+  useEffect(() => {
+    const unsubStudents = onSnapshot(
+      query(collection(db, 'users'), where('role', '==', 'student'), where('email', '==', '')),
+      (snap) => setStudents(snap.docs.map((d) => d.data() as UserProfile)),
       (err) => handleFirestoreError(err, OperationType.LIST, 'users')
     );
 
-    const unsubInvites = onSnapshot(
-      collection(db, 'staffInvites'),
-      (snap) => setInvites(snap.docs.map((d) => d.data() as StaffInvite)),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'staffInvites')
-    );
-
-    const unsubReqs = onSnapshot(
-      collection(db, 'teacherRequests'),
-      (snap) => setTeacherRequests(snap.docs.map((d) => d.data() as TeacherRequest)),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'teacherRequests')
+    const unsubTeachers = onSnapshot(
+      query(collection(db, 'users'), where('role', '==', 'teacher'), where('email', '==', '')),
+      (snap) => setTeachers(snap.docs.map((d) => d.data() as UserProfile)),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'users')
     );
 
     const unsubExams = onSnapshot(
-      collection(db, 'exams'),
+      query(collection(db, 'exams'), where('status', 'in', ['draft', 'published', 'closed'])),
       (snap) => setExams(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Exam, 'id'>) }))),
       (err) => handleFirestoreError(err, OperationType.LIST, 'exams')
     );
 
     const unsubAttempts = onSnapshot(
-      collection(db, 'attempts'),
+      query(collection(db, 'attempts'), where('status', '==', 'submitted')),
       (snap) =>
         setAttempts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) }))),
       (err) => handleFirestoreError(err, OperationType.LIST, 'attempts')
     );
 
     const unsubBroadsheets = onSnapshot(
-      collection(db, 'broadsheets'),
+      query(collection(db, 'broadsheets'), where('grade', 'in', ['A', 'B', 'C', 'D', 'E', 'F'])),
       (snap) =>
         setBroadsheets(
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<BroadsheetEntry, 'id'>) }))
@@ -139,7 +142,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     );
 
     const unsubRosters = onSnapshot(
-      collection(db, 'rosters'),
+      query(collection(db, 'rosters'), where('isActive', '==', true)),
       (snap) =>
         setRosters(
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<RosterStudent, 'id'>) }))
@@ -148,15 +151,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     );
 
     return () => {
-      unsubUsers();
-      unsubInvites();
-      unsubReqs();
+      unsubStudents();
+      unsubTeachers();
       unsubExams();
       unsubAttempts();
       unsubBroadsheets();
       unsubRosters();
     };
   }, []);
+
+  const users = useMemo(() => {
+    return [...teachers, ...students].sort((a, b) =>
+      a.displayName.localeCompare(b.displayName)
+    );
+  }, [teachers, students]);
 
   const classList = useMemo(
     () =>
@@ -177,18 +185,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       .sort((a, b) => b.totalScore - a.totalScore);
   }, [broadsheets, bsClassId, bsSubject]);
 
-  const pendingRequests = useMemo(
-    () => teacherRequests.filter((r) => r.status === 'pending'),
-    [teacherRequests]
-  );
-
   const handleSeedDefaultClasses = async () => {
+    setErrorNotice(null);
     await seedDefaultClasses(profile.uid);
     setStatusNotice('Initialized standard classes (JSS1–JSS3, SS1–SS3) and subjects.');
   };
 
   const handleCreateClass = async (e: React.FormEvent) => {
     e.preventDefault();
+    setErrorNotice(null);
     const code = sanitizeId(newClassCode.toUpperCase());
     if (code.length < 2 || !newClassName.trim()) return;
     const subjects = newClassSubjects
@@ -217,104 +222,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const handleCreateStaffInvite = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const email = inviteEmail.trim().toLowerCase();
-    const code = sanitizeId(
-      inviteCode.trim().toUpperCase() || `STAFF_${Date.now().toString().slice(-5)}`
-    );
-    if (!email || code.length < 4) return;
-
-    try {
-      await setDoc(doc(db, 'staffInvites', code), {
-        code,
-        email,
-        fullName: (inviteName.trim() || email.split('@')[0]).slice(0, 100),
-        staffId: (inviteStaffId.trim() || `TCH-${Date.now().toString().slice(-4)}`).slice(0, 40),
-        role: 'teacher',
-        isActive: true,
-        createdBy: profile.uid,
-        createdAt: serverTimestamp(),
-      });
-      setInviteEmail('');
-      setInviteName('');
-      setInviteStaffId('');
-      setInviteCode('');
-      setStatusNotice(`Issued Teacher Invite Code ${code} for ${email}.`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `staffInvites/${code}`);
-    }
-  };
-
-  const handleApproveTeacherRequest = async (req: TeacherRequest) => {
-    try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'teacherRequests', req.uid), {
-        status: 'approved',
-        updatedAt: serverTimestamp(),
-      });
-
-      const existingUser = users.find((u) => u.uid === req.uid);
-      if (existingUser) {
-        batch.update(doc(db, 'users', req.uid), {
-          role: 'teacher',
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.set(doc(db, 'users', req.uid), {
-          uid: req.uid,
-          email: req.email,
-          displayName: req.displayName,
-          role: 'teacher',
-          classId: '',
-          identifier: `TCH-${req.uid.slice(0, 5).toUpperCase()}`,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      await batch.commit();
-      setStatusNotice(`Approved ${req.displayName} as a Teacher.`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `teacherRequests/${req.uid}`);
-    }
-  };
-
-  const handleRejectTeacherRequest = async (req: TeacherRequest) => {
-    try {
-      await updateDoc(doc(db, 'teacherRequests', req.uid), {
-        status: 'rejected',
-        updatedAt: serverTimestamp(),
-      });
-      setStatusNotice(`Rejected teacher request from ${req.email}.`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `teacherRequests/${req.uid}`);
-    }
-  };
-
-  const handleChangeUserRole = async (user: UserProfile, nextRole: UserRole) => {
-    try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'users', user.uid), {
-        role: nextRole,
-        updatedAt: serverTimestamp(),
-      });
-      if (nextRole === 'admin') {
-        batch.set(doc(db, 'admins', user.uid), {
-          uid: user.uid,
-          email: user.email,
-          grantedBy: profile.uid,
-          createdAt: serverTimestamp(),
-        });
-      }
-      await batch.commit();
-      setStatusNotice(`Updated ${user.displayName} role to ${nextRole}.`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
-    }
-  };
-
   const handleAddRosterStudent = async (e: React.FormEvent) => {
     e.preventDefault();
+    setErrorNotice(null);
     const cleanName = rosterName.trim();
     if (!cleanName) return;
     const normalizedKey = sanitizeId(cleanName.toLowerCase());
@@ -331,7 +241,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         updatedAt: serverTimestamp(),
       });
       setRosterName('');
-      setRosterAdNo('');
       setStatusNotice(`Enrolled ${cleanName} in ${rosterClassId}.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `rosters/${id}`);
@@ -341,6 +250,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const handleSaveAdminTestEdits = async () => {
     const keys = Object.keys(testEdits);
     if (keys.length === 0) return;
+    setErrorNotice(null);
 
     try {
       const batch = writeBatch(db);
@@ -364,6 +274,84 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleUpdateCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorNotice(null);
+    setStatusNotice(null);
+
+    if (!currentPassword) {
+      setErrorNotice('Enter your current password to confirm changes.');
+      return;
+    }
+    if (nextPassword && nextPassword.length < 6) {
+      setErrorNotice('New password must be at least 6 characters long.');
+      return;
+    }
+    if (nextPassword && nextPassword !== confirmNextPassword) {
+      setErrorNotice('New password and confirmation do not match.');
+      return;
+    }
+
+    setSavingCredentials(true);
+    try {
+      const token = await getApiToken();
+      if (!token) {
+        setErrorNotice('Your administrator session expired. Please sign out and sign back in.');
+        return;
+      }
+
+      const res = await fetch('/api/admin/auth/change-credentials', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword,
+          newUsername: nextUsername.trim(),
+          newDisplayName: nextDisplayName.trim(),
+          newPassword: nextPassword,
+        }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        token?: string;
+        admin?: { uid: string; username: string; displayName: string };
+      };
+      if (!res.ok || !data.token || !data.admin) {
+        setErrorNotice(data.error || 'Could not update administrator credentials.');
+        return;
+      }
+
+      const updatedProfile: UserProfile = {
+        ...profile,
+        displayName: data.admin.displayName,
+        identifier: data.admin.username,
+      };
+      try {
+        await updateDoc(doc(db, 'users', profile.uid), {
+          displayName: updatedProfile.displayName,
+          identifier: updatedProfile.identifier,
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Non-blocking profile display sync
+      }
+
+      onCredentialsUpdated(updatedProfile, data.token);
+      setCurrentPassword('');
+      setNextPassword('');
+      setConfirmNextPassword('');
+      setStatusNotice('Updated administrator username and password credentials.');
+    } catch (err) {
+      setErrorNotice(
+        err instanceof Error ? err.message : 'Unable to update administrator credentials.'
+      );
+    } finally {
+      setSavingCredentials(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-slate-50 flex">
       {/* Sidebar */}
@@ -373,9 +361,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <span className="font-display text-lg font-bold text-slate-900 tracking-tight">
               Meridian CBT
             </span>
-            <p className="text-xs text-slate-500 mt-1">
-              Administrator Console
-            </p>
+            <p className="text-xs text-slate-500 mt-1">Administrator Console</p>
           </div>
 
           <nav className="space-y-1">
@@ -415,7 +401,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               }`}
             >
               <Users className="w-4 h-4 shrink-0" />
-              <span>Users & Staff ({pendingRequests.length})</span>
+              <span>Users & Rosters ({users.length})</span>
             </button>
 
             <button
@@ -430,12 +416,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <FileSpreadsheet className="w-4 h-4 shrink-0" />
               <span>Master Broadsheets</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('account')}
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'account'
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <KeyRound className="w-4 h-4 shrink-0" />
+              <span>Admin Credentials</span>
+            </button>
           </nav>
 
           <div className="mt-6 pt-5 border-t border-slate-100 space-y-1.5">
-            <p className="px-3.5 text-[11px] font-semibold text-slate-400">
-              Portal Switcher
-            </p>
+            <p className="px-3.5 text-[11px] font-semibold text-slate-400">Portal Switcher</p>
             <button
               type="button"
               onClick={() => onSwitchWorkspace('teacher')}
@@ -475,8 +472,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <span className="text-sm font-semibold text-slate-900 truncate">
               {profile.displayName}
             </span>
-            <span className="text-xs text-slate-400" aria-hidden="true">·</span>
-            <span className="text-xs text-slate-600 truncate">{profile.email}</span>
+            <span className="text-xs text-slate-400" aria-hidden="true">
+              ·
+            </span>
+            <span className="text-xs font-mono text-slate-600 truncate">
+              {profile.identifier ? `@${profile.identifier}` : 'Administrator'}
+            </span>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -494,8 +495,41 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             >
               Student View
             </button>
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="md:hidden px-3 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-lg whitespace-nowrap"
+            >
+              Sign Out
+            </button>
           </div>
         </header>
+
+        {/* Mobile Nav */}
+        <div className="no-print md:hidden bg-white border-b border-slate-200 px-4 py-2 flex gap-2 overflow-x-auto">
+          {(
+            [
+              ['overview', 'Overview'],
+              ['classes', 'Classes'],
+              ['users', 'Users & Rosters'],
+              ['broadsheets', 'Broadsheets'],
+              ['account', 'Credentials'],
+            ] as Array<[AdminTab, string]>
+          ).map(([tab, label]) => (
+            <button
+              key={tab}
+              type="button"
+              onClick={() => setActiveTab(tab)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap ${
+                activeTab === tab
+                  ? 'bg-blue-50 text-blue-700 font-semibold'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
 
         <main className="flex-1 p-6 sm:p-8 max-w-6xl w-full mx-auto space-y-6">
           {statusNotice && (
@@ -511,6 +545,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           )}
 
+          {errorNotice && (
+            <div className="no-print p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs sm:text-sm text-red-700 flex items-center justify-between gap-4">
+              <span>{errorNotice}</span>
+              <button
+                type="button"
+                onClick={() => setErrorNotice(null)}
+                className="text-xs font-semibold hover:underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {activeTab === 'overview' && (
             <div className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-4">
@@ -519,7 +566,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     School Examination Administration
                   </h1>
                   <p className="text-sm text-slate-600 mt-1">
-                    Monitor CBT examinations, staff authorization, class rosters, and 70/30 broadsheets across all classes.
+                    Monitor CBT examinations, class rosters, and 70/30 broadsheets across all classes.
                   </p>
                 </div>
                 {availableClasses.length === 0 && (
@@ -542,16 +589,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </p>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-xl p-5">
-                  <p className="text-xs font-medium text-slate-500">Registered Users</p>
-                  <p className="font-mono text-2xl font-bold text-slate-900 mt-1">
-                    {users.length}
-                  </p>
+                  <p className="text-xs font-medium text-slate-500">Teachers & Students</p>
+                  <p className="font-mono text-2xl font-bold text-slate-900 mt-1">{users.length}</p>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-xl p-5">
                   <p className="text-xs font-medium text-slate-500">CBT Exams</p>
-                  <p className="font-mono text-2xl font-bold text-blue-700 mt-1">
-                    {exams.length}
-                  </p>
+                  <p className="font-mono text-2xl font-bold text-blue-700 mt-1">{exams.length}</p>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-xl p-5">
                   <p className="text-xs font-medium text-slate-500">Submitted Attempts</p>
@@ -664,9 +707,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   />
                 </div>
                 <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                    Term
-                  </label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">Term</label>
                   <input
                     type="text"
                     value={newClassTerm}
@@ -739,180 +780,57 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   Users, Teachers & Class Rosters
                 </h1>
                 <p className="text-sm text-slate-600 mt-1">
-                  Students and teachers log in directly by name without approval waits or registration numbers. Review active accounts and enroll students into classes below.
+                  Students and teachers sign in directly by name without approval waits or registration numbers. Review active portal users and enroll students into classes below.
                 </p>
               </div>
-
-              {/* Pending Teacher Requests */}
-              {pendingRequests.length > 0 && (
-                <section className="bg-white border border-amber-200 rounded-xl overflow-hidden">
-                  <div className="px-6 py-4 bg-amber-50 border-b border-amber-200">
-                    <h2 className="font-display text-sm font-semibold text-amber-900">
-                      Pending Teacher Access Requests ({pendingRequests.length})
-                    </h2>
-                  </div>
-                  <div className="divide-y divide-slate-200">
-                    {pendingRequests.map((req) => (
-                      <div key={req.uid} className="px-6 py-4 flex items-center justify-between gap-4">
-                        <div>
-                          <p className="text-sm font-semibold text-slate-900">{req.displayName}</p>
-                          <p className="text-xs text-slate-500">
-                            {req.email} · Dept: {req.department}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => handleApproveTeacherRequest(req)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg"
-                          >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            Approve Teacher
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleRejectTeacherRequest(req)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-lg"
-                          >
-                            <XCircle className="w-3.5 h-3.5" />
-                            Reject
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </section>
-              )}
-
-              {/* Issue Staff Invite Code */}
-              <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-                <div className="flex items-center gap-2">
-                  <KeyRound className="w-4 h-4 text-blue-700" />
-                  <h2 className="font-display text-base font-semibold text-slate-900">
-                    Issue Teacher Staff Invite Code
-                  </h2>
-                </div>
-                <form
-                  onSubmit={handleCreateStaffInvite}
-                  className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end"
-                >
-                  <div className="sm:col-span-4">
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Teacher Google Email
-                    </label>
-                    <input
-                      type="email"
-                      required
-                      value={inviteEmail}
-                      onChange={(e) => setInviteEmail(e.target.value)}
-                      placeholder="teacher@school.edu"
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                    />
-                  </div>
-                  <div className="sm:col-span-3">
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Full Name
-                    </label>
-                    <input
-                      type="text"
-                      value={inviteName}
-                      onChange={(e) => setInviteName(e.target.value)}
-                      placeholder="Mr. Adewale"
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Staff ID
-                    </label>
-                    <input
-                      type="text"
-                      value={inviteStaffId}
-                      onChange={(e) => setInviteStaffId(e.target.value)}
-                      placeholder="TCH-014"
-                      className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
-                    />
-                  </div>
-                  <div className="sm:col-span-3 flex gap-2">
-                    <input
-                      type="text"
-                      value={inviteCode}
-                      onChange={(e) => setInviteCode(e.target.value)}
-                      placeholder="Code (auto)"
-                      className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
-                    />
-                    <button
-                      type="submit"
-                      className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap shrink-0"
-                    >
-                      Issue
-                    </button>
-                  </div>
-                </form>
-
-                {invites.length > 0 && (
-                  <div className="pt-2 border-t border-slate-100 text-xs text-slate-600 space-y-1.5">
-                    {invites.map((inv) => (
-                      <div key={inv.code} className="flex items-center justify-between py-1">
-                        <span>
-                          <span className="font-mono font-bold text-slate-900">{inv.code}</span> · {inv.email} · {inv.fullName}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => deleteDoc(doc(db, 'staffInvites', inv.code))}
-                          className="text-red-600 hover:underline"
-                        >
-                          Revoke
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
 
               {/* Registered Users Table */}
               <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
                 <div className="px-6 py-4 border-b border-slate-200">
                   <h2 className="font-display text-base font-semibold text-slate-900">
-                    Registered Accounts ({users.length})
+                    Active Teachers & Students ({users.length})
                   </h2>
                 </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm text-left">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                      <tr>
-                        <th className="py-3 px-5">Name</th>
-                        <th className="py-3 px-4">Class / Type</th>
-                        <th className="py-3 px-5 text-right">Role</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200">
-                      {users.map((u) => (
-                        <tr key={u.uid}>
-                          <td className="py-3 px-5">
-                            <p className="font-medium text-slate-900">{u.displayName}</p>
-                            {u.email && <p className="text-xs text-slate-500">{u.email}</p>}
-                          </td>
-                          <td className="py-3 px-4 font-mono text-xs text-slate-600">
-                            {u.classId ? u.classId : u.email ? 'Google Admin' : 'Name-only portal'}
-                          </td>
-                          <td className="py-3 px-5 text-right">
-                            <select
-                              value={u.role}
-                              disabled={u.uid === profile.uid}
-                              onChange={(e) => handleChangeUserRole(u, e.target.value as UserRole)}
-                              className="px-2.5 py-1.5 text-xs font-medium border border-slate-300 rounded-lg bg-white disabled:opacity-60"
-                            >
-                              <option value="student">Student</option>
-                              <option value="teacher">Teacher</option>
-                              <option value="admin">Admin</option>
-                            </select>
-                          </td>
+                {users.length === 0 ? (
+                  <div className="p-8 text-sm text-slate-500">
+                    No teachers or students have signed in yet.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm text-left">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                        <tr>
+                          <th className="py-3 px-5">Name</th>
+                          <th className="py-3 px-4">Class / Portal</th>
+                          <th className="py-3 px-5 text-right">Role</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {users.map((u) => (
+                          <tr key={u.uid}>
+                            <td className="py-3 px-5">
+                              <p className="font-medium text-slate-900">{u.displayName}</p>
+                            </td>
+                            <td className="py-3 px-4 font-mono text-xs text-slate-600">
+                              {u.classId ? u.classId : 'Name-only portal'}
+                            </td>
+                            <td className="py-3 px-5 text-right">
+                              <span
+                                className={`inline-block px-2.5 py-1 text-xs font-semibold rounded-md capitalize ${
+                                  u.role === 'teacher'
+                                    ? 'bg-blue-50 text-blue-700'
+                                    : 'bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {u.role}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </section>
 
               {/* Enroll Class Roster Student */}
@@ -936,7 +854,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </select>
                   </div>
                   <div className="flex-1 min-w-[180px]">
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Student Name</label>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Student Name
+                    </label>
                     <input
                       type="text"
                       required
@@ -1077,7 +997,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               : String(row.testScore);
                           const numTest =
                             testEdits[row.id] !== undefined
-                              ? Math.max(0, Math.min(30, roundScore(Number(testEdits[row.id]) || 0)))
+                              ? Math.max(
+                                  0,
+                                  Math.min(30, roundScore(Number(testEdits[row.id]) || 0))
+                                )
                               : row.testScore;
                           const total = roundScore(row.examScore + numTest);
                           return (
@@ -1124,6 +1047,105 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
                 )}
               </div>
+            </div>
+          )}
+
+          {activeTab === 'account' && (
+            <div className="space-y-6 max-w-2xl">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-slate-900">
+                  Administrator Credentials
+                </h1>
+                <p className="text-sm text-slate-600 mt-1">
+                  Update your administrator display name, username, or password. Changes take effect immediately for future sign-ins.
+                </p>
+              </div>
+
+              <form
+                onSubmit={handleUpdateCredentials}
+                className="bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+              >
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Administrator Display Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={nextDisplayName}
+                    onChange={(e) => setNextDisplayName(e.target.value)}
+                    className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Username
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={nextUsername}
+                    onChange={(e) => setNextUsername(e.target.value)}
+                    className="w-full px-3.5 py-2.5 text-sm font-mono border border-slate-300 rounded-lg"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      New Password (leave blank to keep current)
+                    </label>
+                    <input
+                      type="password"
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={nextPassword}
+                      onChange={(e) => setNextPassword(e.target.value)}
+                      placeholder="New password"
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Confirm New Password
+                    </label>
+                    <input
+                      type="password"
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={confirmNextPassword}
+                      onChange={(e) => setConfirmNextPassword(e.target.value)}
+                      placeholder="Confirm new password"
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                </div>
+
+                <div className="pt-2 border-t border-slate-100">
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Current Password (required to save changes)
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    autoComplete="current-password"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    placeholder="Enter current password"
+                    className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={savingCredentials}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg"
+                >
+                  <Save className="w-4 h-4" />
+                  <span>{savingCredentials ? 'Saving Credentials...' : 'Update Credentials'}</span>
+                </button>
+              </form>
             </div>
           )}
         </main>

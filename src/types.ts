@@ -114,6 +114,7 @@ export interface ExamAttempt {
   autoSubmitted?: boolean;
   submissionReason?: SubmissionReason;
   status: 'submitted';
+  updatedBy?: string;
   submittedAt?: unknown;
 }
 
@@ -221,7 +222,7 @@ export interface AiCbtReviewResult {
   }>;
 }
 
-export const BOOTSTRAP_ADMIN_EMAIL = 'olaiyajubrilajibola@gmail.com';
+export const PRIMARY_ADMIN_UID = 'adm_primary';
 
 export function sanitizeId(raw: string): string {
   const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
