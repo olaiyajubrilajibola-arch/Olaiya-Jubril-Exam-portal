@@ -2,6 +2,7 @@ import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
+import mammoth from 'mammoth';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -97,6 +98,65 @@ async function generateContentWithRetry(
     }
   }
   throw lastError instanceof Error ? lastError : new Error(`${label} failed.`);
+}
+
+const DOCX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+
+function normalizeUploadMimeType(rawMime: string, fileName: string): string {
+  const mime = rawMime.trim().toLowerCase().split(';')[0];
+  const ext = fileName.trim().toLowerCase();
+  if (mime === 'image/jpg') return 'image/jpeg';
+  if (mime === 'application/x-pdf') return 'application/pdf';
+  if (mime && mime !== 'application/octet-stream') return mime;
+  if (ext.endsWith('.pdf')) return 'application/pdf';
+  if (ext.endsWith('.png')) return 'image/png';
+  if (ext.endsWith('.jpg') || ext.endsWith('.jpeg')) return 'image/jpeg';
+  if (ext.endsWith('.webp')) return 'image/webp';
+  if (ext.endsWith('.heic')) return 'image/heic';
+  if (ext.endsWith('.heif')) return 'image/heif';
+  if (ext.endsWith('.docx')) return DOCX_MIME_TYPE;
+  return mime;
+}
+
+async function extractDocxText(fileBase64: string): Promise<string> {
+  const buffer = Buffer.from(fileBase64, 'base64');
+  if (buffer.length === 0) {
+    throw new Error('Uploaded Word document is empty.');
+  }
+  const result = await mammoth.extractRawText({ buffer });
+  return (result.value || '').trim();
+}
+
+function parseGeminiJson<T>(rawText: string | undefined, label: string): T {
+  let cleaned = (rawText ?? '').trim();
+  if (cleaned.startsWith('```')) {
+    cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  }
+  if (!cleaned) {
+    throw new Error(`${label} returned an empty response. Please try a clearer image, PDF, or text sheet.`);
+  }
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const firstBracket = cleaned.indexOf('[');
+    const startIdx =
+      firstBrace >= 0 && firstBracket >= 0
+        ? Math.min(firstBrace, firstBracket)
+        : Math.max(firstBrace, firstBracket);
+    if (startIdx >= 0) {
+      const endChar = cleaned[startIdx] === '[' ? ']' : '}';
+      const endIdx = cleaned.lastIndexOf(endChar);
+      if (endIdx > startIdx) {
+        try {
+          return JSON.parse(cleaned.slice(startIdx, endIdx + 1)) as T;
+        } catch {
+          // Fall through
+        }
+      }
+    }
+    throw new Error(`${label} returned malformed output. Please try uploading again.`);
+  }
 }
 
 interface NameSessionPayload {
@@ -361,7 +421,42 @@ interface ParsedQuestion {
   explanation: string;
 }
 
-function tryStructuredParse(rawText: string, fileName?: string): ParsedQuestion[] | null {
+function splitCsvRow(line: string): string[] {
+  const cols: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      cols.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  cols.push(current.trim());
+  return cols;
+}
+
+function ensureMinPromptLength(prompt: string): string {
+  const clean = prompt.trim();
+  if (clean.length >= 3) return clean.slice(0, 2000);
+  if (clean.length === 0) return '';
+  return `Question: ${clean}`.slice(0, 2000);
+}
+
+function tryStructuredParse(
+  rawText: string,
+  fileName?: string,
+  questionMode: 'mixed' | 'obj' | 'fill_in_gap' | 'written' = 'mixed'
+): ParsedQuestion[] | null {
   const trimmed = rawText.trim();
   if (!trimmed) return null;
 
@@ -372,7 +467,7 @@ function tryStructuredParse(rawText: string, fileName?: string): ParsedQuestion[
       if (Array.isArray(parsed) && parsed.length > 0) {
         const mapped = parsed
           .map((item): ParsedQuestion | null => {
-            const prompt = String(item.prompt ?? item.question ?? '').trim();
+            const prompt = ensureMinPromptLength(String(item.prompt ?? item.question ?? ''));
             if (!prompt) return null;
 
             const explicitType = String(item.questionType ?? item.type ?? '').toLowerCase();
@@ -406,7 +501,7 @@ function tryStructuredParse(rawText: string, fileName?: string): ParsedQuestion[
                 correctIndex: -1,
                 acceptedAnswers: rawAccepted.slice(0, 10),
                 markingScheme: markingScheme || rawAccepted.join('; '),
-                explanation: String(item.explanation ?? '').trim(),
+                explanation: String(item.explanation ?? '').trim().slice(0, 1000),
               };
             }
 
@@ -431,14 +526,14 @@ function tryStructuredParse(rawText: string, fileName?: string): ParsedQuestion[
                 correctIndex: -1,
                 acceptedAnswers: rawAccepted.slice(0, 10),
                 markingScheme,
-                explanation: String(item.explanation ?? '').trim(),
+                explanation: String(item.explanation ?? '').trim().slice(0, 1000),
               };
             }
 
             if (rawOpts.length < 4) return null;
             let correctIndex = 0;
             if (typeof item.correctIndex === 'number' && item.correctIndex >= 0 && item.correctIndex <= 3) {
-              correctIndex = item.correctIndex;
+              correctIndex = Math.round(item.correctIndex);
             } else {
               const ans = String(item.answer ?? item.correct ?? 'A').trim().toUpperCase();
               const letterIdx = ['A', 'B', 'C', 'D'].indexOf(ans.charAt(0));
@@ -447,11 +542,16 @@ function tryStructuredParse(rawText: string, fileName?: string): ParsedQuestion[
             return {
               questionType: 'obj',
               prompt,
-              options: [rawOpts[0], rawOpts[1], rawOpts[2], rawOpts[3]],
+              options: [
+                rawOpts[0].slice(0, 500),
+                rawOpts[1].slice(0, 500),
+                rawOpts[2].slice(0, 500),
+                rawOpts[3].slice(0, 500),
+              ],
               correctIndex,
               acceptedAnswers: [],
               markingScheme,
-              explanation: String(item.explanation ?? '').trim(),
+              explanation: String(item.explanation ?? '').trim().slice(0, 1000),
             };
           })
           .filter((q): q is ParsedQuestion => q !== null);
@@ -468,19 +568,23 @@ function tryStructuredParse(rawText: string, fileName?: string): ParsedQuestion[
     const lines = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
     const results: ParsedQuestion[] = [];
     for (let i = 0; i < lines.length; i++) {
-      const cols = lines[i].split(',').map((c) => c.replace(/^"|"$/g, '').trim());
+      const cols = splitCsvRow(lines[i]);
       if (i === 0 && cols[0].toLowerCase().includes('question')) continue;
       if (cols.length >= 6 && cols[0]) {
+        const prompt = ensureMinPromptLength(cols[0]);
+        if (!prompt) continue;
         const hasAllOpts = cols[1] && cols[2] && cols[3] && cols[4];
         if (!hasAllOpts && cols[5]) {
+          const accepted = cols[5].split('|').map((s) => s.trim()).filter(Boolean).slice(0, 10);
+          if (accepted.length === 0) continue;
           results.push({
             questionType: 'fill_in_gap',
-            prompt: cols[0],
+            prompt,
             options: [],
             correctIndex: -1,
-            acceptedAnswers: cols[5].split('|').map((s) => s.trim()).filter(Boolean).slice(0, 10),
-            markingScheme: cols[7] ?? '',
-            explanation: cols[6] ?? '',
+            acceptedAnswers: accepted,
+            markingScheme: (cols[7] ?? '').slice(0, 2000),
+            explanation: (cols[6] ?? '').slice(0, 1000),
           });
         } else if (hasAllOpts) {
           const ans = cols[5].toUpperCase();
@@ -489,17 +593,167 @@ function tryStructuredParse(rawText: string, fileName?: string): ParsedQuestion[
           const correctIndex = idx >= 0 ? idx : numIdx >= 0 && numIdx <= 3 ? numIdx : 0;
           results.push({
             questionType: 'obj',
-            prompt: cols[0],
-            options: [cols[1], cols[2], cols[3], cols[4]],
+            prompt,
+            options: [
+              cols[1].slice(0, 500),
+              cols[2].slice(0, 500),
+              cols[3].slice(0, 500),
+              cols[4].slice(0, 500),
+            ],
             correctIndex,
             acceptedAnswers: [],
-            markingScheme: cols[7] ?? '',
-            explanation: cols[6] ?? '',
+            markingScheme: (cols[7] ?? '').slice(0, 2000),
+            explanation: (cols[6] ?? '').slice(0, 1000),
           });
         }
       }
     }
     if (results.length > 0) return results;
+  }
+
+  // 3. Rigid numbered Q&A plain-text blocks (only when starting directly with Question 1 and no passage header)
+  if (/^\s*(?:Q(?:uestion)?\s*)?1[.)]\s+/i.test(trimmed)) {
+    const blocks = trimmed
+      .split(/\n(?=\s*(?:Q(?:uestion)?\s*)?\d{1,3}[.)]\s+)/i)
+      .map((b) => b.trim())
+      .filter(Boolean);
+
+    if (blocks.length >= 1) {
+      const parsedBlocks: ParsedQuestion[] = [];
+      let allClean = true;
+
+      for (const block of blocks) {
+        const lines = block.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        if (lines.length < 2) {
+          allClean = false;
+          break;
+        }
+        const firstLine = lines[0].replace(/^(?:Q(?:uestion)?\s*)?\d{1,3}[.)]\s+/i, '').trim();
+        const opts: Record<string, string> = {};
+        let answerLine = '';
+        let markingLine = '';
+        let explanationLine = '';
+        const extraPromptLines: string[] = [];
+
+        for (let i = 1; i < lines.length; i++) {
+          const line = lines[i];
+          const optMatch = line.match(/^\(?([A-D])\)?[.)]\s+(.+)$/i);
+          if (optMatch) {
+            opts[optMatch[1].toUpperCase()] = optMatch[2].trim();
+            continue;
+          }
+          const ansMatch = line.match(/^(?:Answer|Ans|Correct(?:\s+Answer)?)\s*:\s*(.+)$/i);
+          if (ansMatch) {
+            answerLine = ansMatch[1].trim();
+            continue;
+          }
+          const schemeMatch = line.match(/^(?:Marking\s*Scheme|Rubric)\s*:\s*(.+)$/i);
+          if (schemeMatch) {
+            markingLine = schemeMatch[1].trim();
+            continue;
+          }
+          const expMatch = line.match(/^Explanation\s*:\s*(.+)$/i);
+          if (expMatch) {
+            explanationLine = expMatch[1].trim();
+            continue;
+          }
+          if (Object.keys(opts).length === 0 && !answerLine && !markingLine) {
+            extraPromptLines.push(line);
+          } else {
+            allClean = false;
+            break;
+          }
+        }
+
+        if (!allClean) break;
+        const fullPrompt = ensureMinPromptLength([firstLine, ...extraPromptLines].join(' ').trim());
+        if (!fullPrompt) {
+          allClean = false;
+          break;
+        }
+
+        if (opts.A && opts.B && opts.C && opts.D && answerLine) {
+          const letter = answerLine.trim().toUpperCase().charAt(0);
+          const idx = ['A', 'B', 'C', 'D'].indexOf(letter);
+          if (idx < 0) {
+            allClean = false;
+            break;
+          }
+          parsedBlocks.push({
+            questionType: 'obj',
+            prompt: fullPrompt,
+            options: [
+              opts.A.slice(0, 500),
+              opts.B.slice(0, 500),
+              opts.C.slice(0, 500),
+              opts.D.slice(0, 500),
+            ],
+            correctIndex: idx,
+            acceptedAnswers: [],
+            markingScheme: markingLine.slice(0, 2000),
+            explanation: explanationLine.slice(0, 1000),
+          });
+        } else if (
+          Object.keys(opts).length === 0 &&
+          markingLine &&
+          /^written\s+response\s*:/i.test(fullPrompt)
+        ) {
+          const cleanWrittenPrompt = ensureMinPromptLength(
+            fullPrompt.replace(/^written\s+response\s*:\s*/i, '')
+          );
+          if (!cleanWrittenPrompt) {
+            allClean = false;
+            break;
+          }
+          parsedBlocks.push({
+            questionType: 'written',
+            prompt: cleanWrittenPrompt,
+            options: [],
+            correctIndex: -1,
+            acceptedAnswers: [],
+            markingScheme: markingLine.slice(0, 2000),
+            explanation: explanationLine.slice(0, 1000),
+          });
+        } else if (
+          Object.keys(opts).length === 0 &&
+          answerLine &&
+          (/^fill\s+in\s+the\s+gap\s*:/i.test(fullPrompt) || /_{3,}/.test(fullPrompt))
+        ) {
+          const cleanGapPrompt = ensureMinPromptLength(
+            fullPrompt.replace(/^fill\s+in\s+the\s+gap\s*:\s*/i, '')
+          );
+          const accepted = answerLine
+            .split(',')
+            .map((a) => a.trim().slice(0, 300))
+            .filter(Boolean)
+            .slice(0, 10);
+          if (!cleanGapPrompt || accepted.length === 0) {
+            allClean = false;
+            break;
+          }
+          parsedBlocks.push({
+            questionType: 'fill_in_gap',
+            prompt: cleanGapPrompt,
+            options: [],
+            correctIndex: -1,
+            acceptedAnswers: accepted,
+            markingScheme: markingLine.slice(0, 2000),
+            explanation: explanationLine.slice(0, 1000),
+          });
+        } else {
+          allClean = false;
+          break;
+        }
+      }
+
+      if (
+        allClean &&
+        parsedBlocks.length === blocks.length &&
+        (questionMode === 'mixed' || parsedBlocks.every((q) => q.questionType === questionMode))
+      ) {
+        return parsedBlocks;
+      }
+    }
   }
 
   return null;
@@ -512,6 +766,7 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/webp',
   'image/heic',
   'image/heif',
+  DOCX_MIME_TYPE,
 ]);
 
 async function startServer() {
@@ -826,10 +1081,11 @@ async function startServer() {
       questionMode?: unknown;
     };
 
-    const text = typeof body.text === 'string' ? body.text : '';
-    const fileBase64 = typeof body.fileBase64 === 'string' ? body.fileBase64 : '';
-    const mimeType = typeof body.mimeType === 'string' ? body.mimeType : '';
+    let text = typeof body.text === 'string' ? body.text : '';
+    let fileBase64 = typeof body.fileBase64 === 'string' ? body.fileBase64 : '';
+    const rawMimeType = typeof body.mimeType === 'string' ? body.mimeType : '';
     const fileName = typeof body.fileName === 'string' ? body.fileName : '';
+    let mimeType = normalizeUploadMimeType(rawMimeType, fileName);
     const subject = typeof body.subject === 'string' ? body.subject : 'General';
     const classId = typeof body.classId === 'string' ? body.classId : '';
     const questionMode =
@@ -845,13 +1101,31 @@ async function startServer() {
     }
 
     if (fileBase64 && !ALLOWED_MIME_TYPES.has(mimeType)) {
-      res.status(400).json({ error: 'Unsupported binary file type. Upload a PDF, PNG, JPEG, WebP, or HEIC image.' });
+      res.status(400).json({ error: 'Unsupported file type. Upload a PDF, DOCX, TXT, CSV, JSON, PNG, JPEG, WebP, or HEIC image.' });
       return;
     }
 
-    // Check deterministic structured parser for explicit JSON or CSV files
+    // Extract text from Word .docx files on the server
+    if (fileBase64 && mimeType === DOCX_MIME_TYPE) {
+      try {
+        const docxText = await extractDocxText(fileBase64);
+        if (!docxText) {
+          res.status(422).json({ error: 'No readable text was found inside that Word (.docx) document. If it contains scanned images, save it as a PDF or upload screenshots.' });
+          return;
+        }
+        text = [docxText, text.trim()].filter(Boolean).join('\n\n');
+        fileBase64 = '';
+        mimeType = 'text/plain';
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Could not read Word (.docx) document.';
+        res.status(422).json({ error: `Word document extraction failed: ${message}` });
+        return;
+      }
+    }
+
+    // Check deterministic structured parser for explicit JSON, CSV, or cleanly numbered Q&A text
     if (text.trim() && !fileBase64) {
-      const structured = tryStructuredParse(text, fileName);
+      const structured = tryStructuredParse(text, fileName, questionMode);
       if (structured && structured.length > 0) {
         res.json({
           questions: structured.slice(0, 200),
@@ -866,7 +1140,7 @@ async function startServer() {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       res.status(503).json({
-        error: 'GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets, or upload a structured CSV/JSON file.',
+        error: 'GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets, or upload a structured CSV/JSON/numbered TXT file.',
       });
       return;
     }
@@ -988,30 +1262,23 @@ async function startServer() {
       'Question extraction'
       );
 
-      const jsonText = (response.text ?? '{}').trim();
-      const parsedObj = JSON.parse(jsonText) as
+      type RawExtractedQuestion = {
+        questionType?: string;
+        prompt?: string;
+        options?: string[];
+        correctIndex?: number;
+        acceptedAnswers?: string[];
+        markingScheme?: string;
+        explanation?: string;
+      };
+      const parsedObj = parseGeminiJson<
         | {
             passageTitle?: string;
             comprehensionPassage?: string;
-            questions?: Array<{
-              questionType?: string;
-              prompt?: string;
-              options?: string[];
-              correctIndex?: number;
-              acceptedAnswers?: string[];
-              markingScheme?: string;
-              explanation?: string;
-            }>;
+            questions?: RawExtractedQuestion[];
           }
-        | Array<{
-            questionType?: string;
-            prompt?: string;
-            options?: string[];
-            correctIndex?: number;
-            acceptedAnswers?: string[];
-            markingScheme?: string;
-            explanation?: string;
-          }>;
+        | RawExtractedQuestion[]
+      >(response.text, 'Question extraction');
 
       const rawQuestions = Array.isArray(parsedObj) ? parsedObj : parsedObj.questions || [];
       const passageTitle = Array.isArray(parsedObj)
@@ -1023,7 +1290,7 @@ async function startServer() {
 
       const sanitized: ParsedQuestion[] = (Array.isArray(rawQuestions) ? rawQuestions : [])
         .map((q): ParsedQuestion | null => {
-          const prompt = String(q.prompt ?? '').trim();
+          const prompt = ensureMinPromptLength(String(q.prompt ?? ''));
           if (!prompt) return null;
 
           const opts = Array.isArray(q.options)
@@ -1041,7 +1308,7 @@ async function startServer() {
           if (wantsWritten) {
             return {
               questionType: 'written',
-              prompt: prompt.slice(0, 2000),
+              prompt,
               options: [],
               correctIndex: -1,
               acceptedAnswers: accepted.slice(0, 10).map((a) => a.slice(0, 300)),
@@ -1049,7 +1316,8 @@ async function startServer() {
                 markingScheme ||
                 (accepted.length > 0
                   ? `Key expected points: ${accepted.join(', ')}`
-                  : String(q.explanation ?? '').trim().slice(0, 1000)),
+                  : String(q.explanation ?? '').trim().slice(0, 1000)) ||
+                'Award marks for accurate conceptual explanation and supporting details.',
               explanation: String(q.explanation ?? '').trim().slice(0, 1000),
             };
           }
@@ -1067,7 +1335,7 @@ async function startServer() {
                 : ['Answer'];
             return {
               questionType: 'fill_in_gap',
-              prompt: prompt.slice(0, 2000),
+              prompt,
               options: [],
               correctIndex: -1,
               acceptedAnswers: fallbackAns.slice(0, 10).map((a) => a.slice(0, 300)),
@@ -1081,12 +1349,15 @@ async function startServer() {
             opts.push(`Option ${['A', 'B', 'C', 'D'][opts.length]}`);
           }
           const idx =
-            typeof q.correctIndex === 'number' && q.correctIndex >= 0 && q.correctIndex <= 3
+            typeof q.correctIndex === 'number' &&
+            Number.isFinite(q.correctIndex) &&
+            q.correctIndex >= 0 &&
+            q.correctIndex <= 3
               ? Math.round(q.correctIndex)
               : 0;
           return {
             questionType: 'obj',
-            prompt: prompt.slice(0, 2000),
+            prompt,
             options: [
               opts[0].slice(0, 500),
               opts[1].slice(0, 500),
@@ -1131,16 +1402,19 @@ async function startServer() {
       text?: unknown;
       fileBase64?: unknown;
       mimeType?: unknown;
+      fileName?: unknown;
       subject?: unknown;
     };
 
     const text = typeof body.text === 'string' ? body.text.trim() : '';
     const fileBase64 = typeof body.fileBase64 === 'string' ? body.fileBase64 : '';
-    const mimeType = typeof body.mimeType === 'string' ? body.mimeType : '';
+    const rawMimeType = typeof body.mimeType === 'string' ? body.mimeType : '';
+    const fileName = typeof body.fileName === 'string' ? body.fileName : '';
+    const mimeType = normalizeUploadMimeType(rawMimeType, fileName);
     const subject = typeof body.subject === 'string' ? body.subject.trim() : 'English Language';
 
     if (!text && !fileBase64) {
-      res.status(400).json({ error: 'Provide passage text or upload a passage file (PDF, image, TXT, or MD).' });
+      res.status(400).json({ error: 'Provide passage text or upload a passage file (PDF, DOCX, image, TXT, or MD).' });
       return;
     }
 
@@ -1154,14 +1428,34 @@ async function startServer() {
     }
 
     if (!ALLOWED_MIME_TYPES.has(mimeType)) {
-      res.status(400).json({ error: 'Unsupported passage file type. Upload a PDF, PNG, JPEG, WebP, TXT, or MD file.' });
+      res.status(400).json({ error: 'Unsupported passage file type. Upload a PDF, DOCX, PNG, JPEG, WebP, TXT, or MD file.' });
       return;
+    }
+
+    if (mimeType === DOCX_MIME_TYPE) {
+      try {
+        const docxText = await extractDocxText(fileBase64);
+        if (!docxText) {
+          res.status(422).json({ error: 'No readable passage text was found in that Word (.docx) document.' });
+          return;
+        }
+        res.json({
+          passageTitle: '',
+          comprehensionPassage: docxText.slice(0, 30000),
+          method: 'docx',
+        });
+        return;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Word document extraction failed';
+        res.status(422).json({ error: `Passage extraction failed: ${message}` });
+        return;
+      }
     }
 
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       res.status(503).json({
-        error: 'GEMINI_API_KEY is not configured on the server to read PDF/image passages. Paste the passage text or upload a TXT/MD file instead.',
+        error: 'GEMINI_API_KEY is not configured on the server to read PDF/image passages. Paste the passage text or upload a TXT/MD/DOCX file instead.',
       });
       return;
     }
@@ -1210,10 +1504,10 @@ async function startServer() {
       'Passage extraction'
       );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+      const parsed = parseGeminiJson<{
         passageTitle?: string;
         comprehensionPassage?: string;
-      };
+      }>(response.text, 'Passage extraction');
       const extractedText = String(parsed.comprehensionPassage ?? '').trim().slice(0, 30000);
       if (!extractedText) {
         res.status(422).json({ error: 'No readable comprehension passage text was found in that file.' });

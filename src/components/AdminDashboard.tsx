@@ -47,6 +47,7 @@ import { ApiTokenGetter, apiFetchWithAuth, readApiJson } from '../utils/apiClien
 import {
   DEFAULT_CLASSES,
   downloadBroadsheetCsv,
+  ensureClassDocumentExists,
   formatTimestamp,
   getMergedClassCatalog,
   groupClassesByCurriculum,
@@ -251,6 +252,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const normalizedKey = sanitizeId(cleanName.toLowerCase());
     const id = buildRosterId(rosterClassId, `name_${normalizedKey}`);
     try {
+      await ensureClassDocumentExists(rosterClassId, profile.uid);
       await setDoc(doc(db, 'rosters', id), {
         admissionNo: '',
         fullName: cleanName.slice(0, 100),

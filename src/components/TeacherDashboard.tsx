@@ -277,52 +277,122 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     return found?.subjects || ['Mathematics', 'English Language', 'Physics', 'Chemistry', 'Biology'];
   }, [classList, examClassId]);
 
+  const DOCX_MIME_TYPE =
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+
+  const inferImageMimeType = (file: File): string => {
+    const raw = (file.type || '').trim().toLowerCase();
+    if (raw === 'image/jpg') return 'image/jpeg';
+    if (raw.startsWith('image/')) return raw;
+    const ext = file.name.toLowerCase();
+    if (ext.endsWith('.png')) return 'image/png';
+    if (ext.endsWith('.webp')) return 'image/webp';
+    if (ext.endsWith('.heic')) return 'image/heic';
+    if (ext.endsWith('.heif')) return 'image/heif';
+    return 'image/jpeg';
+  };
+
+  const formatDefaultTitleFromFilename = (fileName: string): string => {
+    const base = fileName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (base.length < 3) return '';
+    return base.slice(0, 120);
+  };
+
+  const readFileAsBase64 = (file: File, label: string): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error(`Could not read ${label} "${file.name}".`));
+      reader.onload = () => {
+        const resultStr = String(reader.result || '');
+        const b64 = resultStr.includes(',') ? resultStr.split(',')[1] : resultStr;
+        if (!b64) {
+          reject(new Error(`The selected file "${file.name}" appears to be empty.`));
+          return;
+        }
+        resolve(b64);
+      };
+      reader.readAsDataURL(file);
+    });
+
   const compressImageToBase64 = (
     file: File
   ): Promise<{ base64: string; mimeType: string; previewUrl: string }> =>
     new Promise((resolve, reject) => {
+      const fallbackMime = inferImageMimeType(file);
       const reader = new FileReader();
       reader.onerror = () => reject(new Error('Could not read the selected image file.'));
       reader.onload = () => {
         const dataUrl = String(reader.result || '');
         const img = new Image();
         img.onload = () => {
-          const maxEdge = 2048;
-          let width = img.naturalWidth || img.width;
-          let height = img.naturalHeight || img.height;
-          if (width > maxEdge || height > maxEdge) {
-            if (width >= height) {
-              height = Math.round((height * maxEdge) / width);
-              width = maxEdge;
-            } else {
-              width = Math.round((width * maxEdge) / height);
-              height = maxEdge;
+          const attempts = [
+            { maxEdge: 2048, quality: 0.86 },
+            { maxEdge: 1600, quality: 0.78 },
+            { maxEdge: 1280, quality: 0.72 },
+          ];
+          const natW = img.naturalWidth || img.width || 1;
+          const natH = img.naturalHeight || img.height || 1;
+          let bestJpegUrl = '';
+          let bestB64 = '';
+
+          for (const attempt of attempts) {
+            let width = natW;
+            let height = natH;
+            if (width > attempt.maxEdge || height > attempt.maxEdge) {
+              if (width >= height) {
+                height = Math.round((height * attempt.maxEdge) / width);
+                width = attempt.maxEdge;
+              } else {
+                width = Math.round((width * attempt.maxEdge) / height);
+                height = attempt.maxEdge;
+              }
             }
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, width);
+            canvas.height = Math.max(1, height);
+            const ctx = canvas.getContext('2d');
+            if (!ctx) break;
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            bestJpegUrl = canvas.toDataURL('image/jpeg', attempt.quality);
+            bestB64 = bestJpegUrl.split(',')[1] || '';
+            if (bestB64.length <= 3_200_000) break;
           }
-          const canvas = document.createElement('canvas');
-          canvas.width = Math.max(1, width);
-          canvas.height = Math.max(1, height);
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
+
+          if (!bestB64) {
             const rawB64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-            resolve({ base64: rawB64, mimeType: file.type || 'image/jpeg', previewUrl: dataUrl });
+            if (rawB64.length > 8_000_000) {
+              reject(new Error('Selected image is too large to upload cleanly. Please crop or resize it under 6 MB.'));
+              return;
+            }
+            resolve({ base64: rawB64, mimeType: fallbackMime, previewUrl: dataUrl });
             return;
           }
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          const jpegUrl = canvas.toDataURL('image/jpeg', 0.86);
+
           resolve({
-            base64: jpegUrl.split(',')[1] || '',
+            base64: bestB64,
             mimeType: 'image/jpeg',
-            previewUrl: jpegUrl,
+            previewUrl: bestJpegUrl,
           });
         };
         img.onerror = () => {
           const rawB64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+          if (!rawB64) {
+            reject(new Error('Could not decode the selected image file.'));
+            return;
+          }
+          if (rawB64.length > 8_000_000) {
+            reject(
+              new Error(
+                'This image format could not be compressed in-browser and exceeds 6 MB. Please convert it to JPEG/PNG or resize it.'
+              )
+            );
+            return;
+          }
           resolve({
             base64: rawB64,
-            mimeType: file.type || 'image/jpeg',
+            mimeType: fallbackMime,
             previewUrl: dataUrl,
           });
         };
@@ -330,6 +400,82 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       };
       reader.readAsDataURL(file);
     });
+
+  const runQuestionConversion = async (source: {
+    text: string;
+    fileBase64?: string;
+    mimeType?: string;
+    fileName?: string;
+  }) => {
+    if (!source.text.trim() && !source.fileBase64) {
+      setConvertError('Paste exam questions or upload a question file first.');
+      return;
+    }
+
+    setConverting(true);
+    setConvertError(null);
+    setConvertNotice(
+      source.fileName
+        ? `Converting "${source.fileName}" into CBT questions...`
+        : 'Converting question text into CBT format...'
+    );
+
+    try {
+      const response = await apiFetchWithAuth(
+        '/api/convert-questions',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            text: source.text,
+            fileBase64: source.fileBase64,
+            mimeType: source.mimeType,
+            fileName: source.fileName,
+            subject: examSubject,
+            classId: examClassId,
+            questionMode,
+          }),
+        },
+        getApiToken,
+        130_000
+      );
+
+      const data = await readApiJson<{
+        questions?: DraftQuestion[];
+        passageTitle?: string;
+        comprehensionPassage?: string;
+        method?: string;
+      }>(response);
+
+      if (!response.ok || !data.questions) {
+        setConvertNotice(null);
+        setConvertError(data.error || 'Could not convert questions from the provided content.');
+        return;
+      }
+
+      const detectedPassage = (data.comprehensionPassage || '').trim();
+      let passageMsg = '';
+      if (detectedPassage && !comprehensionPassage.trim()) {
+        setComprehensionPassage(detectedPassage);
+        if (data.passageTitle && !passageTitle.trim()) {
+          setPassageTitle(data.passageTitle);
+        }
+        passageMsg = ' A comprehension passage was also detected and loaded into the Passage box.';
+      }
+
+      setDraftQuestions(data.questions);
+      setConvertNotice(
+        `Converted ${data.questions.length} question(s) into CBT format.${passageMsg} Review below and click Publish or Save as Draft.`
+      );
+    } catch (err) {
+      setConvertNotice(null);
+      setConvertError(err instanceof Error ? err.message : 'Network error during conversion.');
+    } finally {
+      setConverting(false);
+    }
+  };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -339,15 +485,59 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     setConvertNotice(null);
 
     const ext = file.name.toLowerCase();
-    if (ext.endsWith('.txt') || ext.endsWith('.md') || ext.endsWith('.csv') || ext.endsWith('.json')) {
-      const reader = new FileReader();
-      reader.onload = () => {
-        setRawQuestionText(String(reader.result || ''));
-        setUploadedFile({ name: file.name, mimeType: file.type || 'text/plain' });
-      };
-      reader.readAsText(file);
-    } else if (
-      file.type.startsWith('image/') ||
+    const mimeLower = (file.type || '').trim().toLowerCase();
+
+    if (ext.endsWith('.doc')) {
+      setConvertError(
+        'Legacy .doc files cannot be parsed directly. Please save the file as .docx, .pdf, or .txt and upload again.'
+      );
+      return;
+    }
+
+    if (
+      ext.endsWith('.txt') ||
+      ext.endsWith('.md') ||
+      ext.endsWith('.csv') ||
+      ext.endsWith('.json') ||
+      mimeLower === 'text/plain' ||
+      mimeLower === 'text/csv' ||
+      mimeLower === 'application/json' ||
+      mimeLower === 'text/markdown'
+    ) {
+      if (file.size > 5 * 1024 * 1024) {
+        setConvertError('Text/CSV/JSON question file must be under 5 MB.');
+        return;
+      }
+      try {
+        const textContent = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onerror = () => reject(new Error(`Could not read "${file.name}".`));
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.readAsText(file);
+        });
+        if (!textContent.trim()) {
+          setConvertError(`The file "${file.name}" is empty.`);
+          return;
+        }
+        if (!examTitle.trim()) {
+          const suggested = formatDefaultTitleFromFilename(file.name);
+          if (suggested) setExamTitle(suggested);
+        }
+        setRawQuestionText(textContent);
+        setUploadedFile({ name: file.name, mimeType: mimeLower || 'text/plain' });
+        await runQuestionConversion({
+          text: textContent,
+          fileName: file.name,
+          mimeType: mimeLower || 'text/plain',
+        });
+      } catch (err) {
+        setConvertError(err instanceof Error ? err.message : 'Could not read the uploaded file.');
+      }
+      return;
+    }
+
+    if (
+      mimeLower.startsWith('image/') ||
       ext.endsWith('.png') ||
       ext.endsWith('.jpg') ||
       ext.endsWith('.jpeg') ||
@@ -360,34 +550,87 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         return;
       }
       try {
+        setConvertNotice(`Preparing image "${file.name}"...`);
         const { base64, mimeType, previewUrl } = await compressImageToBase64(file);
+        if (!examTitle.trim()) {
+          const suggested = formatDefaultTitleFromFilename(file.name);
+          if (suggested) setExamTitle(suggested);
+        }
+        setRawQuestionText('');
         setUploadedFile({
           name: file.name,
           mimeType,
           base64,
           previewUrl,
         });
-        setConvertNotice(
-          `Picture "${file.name}" attached. Click "Convert Picture to Questions" below to extract OBJ, Fill-in-the-Gap, or Written questions.`
-        );
+        await runQuestionConversion({
+          text: '',
+          fileBase64: base64,
+          mimeType,
+          fileName: file.name,
+        });
       } catch (err) {
+        setConvertNotice(null);
         setConvertError(err instanceof Error ? err.message : 'Could not process image file.');
       }
-    } else if (file.type === 'application/pdf') {
-      if (file.size > 15 * 1024 * 1024) {
-        setConvertError('Uploaded PDF must be under 15 MB.');
+      return;
+    }
+
+    if (mimeLower === 'application/pdf' || mimeLower === 'application/x-pdf' || ext.endsWith('.pdf')) {
+      if (file.size > 12 * 1024 * 1024) {
+        setConvertError('Uploaded PDF must be under 12 MB.');
         return;
       }
-      const reader = new FileReader();
-      reader.onload = () => {
-        const resultStr = String(reader.result || '');
-        const base64 = resultStr.includes(',') ? resultStr.split(',')[1] : resultStr;
-        setUploadedFile({ name: file.name, mimeType: file.type, base64 });
-      };
-      reader.readAsDataURL(file);
-    } else {
-      setConvertError('Please upload a TXT, CSV, JSON, MD, PDF, or photo/image file.');
+      try {
+        setConvertNotice(`Reading PDF "${file.name}"...`);
+        const base64 = await readFileAsBase64(file, 'PDF');
+        if (!examTitle.trim()) {
+          const suggested = formatDefaultTitleFromFilename(file.name);
+          if (suggested) setExamTitle(suggested);
+        }
+        setRawQuestionText('');
+        setUploadedFile({ name: file.name, mimeType: 'application/pdf', base64 });
+        await runQuestionConversion({
+          text: '',
+          fileBase64: base64,
+          mimeType: 'application/pdf',
+          fileName: file.name,
+        });
+      } catch (err) {
+        setConvertNotice(null);
+        setConvertError(err instanceof Error ? err.message : 'Could not read PDF file.');
+      }
+      return;
     }
+
+    if (mimeLower === DOCX_MIME_TYPE || ext.endsWith('.docx')) {
+      if (file.size > 12 * 1024 * 1024) {
+        setConvertError('Uploaded Word (.docx) document must be under 12 MB.');
+        return;
+      }
+      try {
+        setConvertNotice(`Reading Word document "${file.name}"...`);
+        const base64 = await readFileAsBase64(file, 'Word document');
+        if (!examTitle.trim()) {
+          const suggested = formatDefaultTitleFromFilename(file.name);
+          if (suggested) setExamTitle(suggested);
+        }
+        setRawQuestionText('');
+        setUploadedFile({ name: file.name, mimeType: DOCX_MIME_TYPE, base64 });
+        await runQuestionConversion({
+          text: '',
+          fileBase64: base64,
+          mimeType: DOCX_MIME_TYPE,
+          fileName: file.name,
+        });
+      } catch (err) {
+        setConvertNotice(null);
+        setConvertError(err instanceof Error ? err.message : 'Could not read Word (.docx) file.');
+      }
+      return;
+    }
+
+    setConvertError('Please upload a TXT, CSV, JSON, MD, DOCX, PDF, or photo/image file.');
   };
 
   const handlePassageFileUpload = async (
@@ -406,8 +649,22 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     }
 
     const ext = file.name.toLowerCase();
-    if (ext.endsWith('.txt') || ext.endsWith('.md')) {
+    const mimeLower = (file.type || '').trim().toLowerCase();
+
+    if (ext.endsWith('.doc')) {
+      const msg = 'Legacy .doc files cannot be parsed directly. Please save as .docx, .pdf, or .txt.';
+      if (target === 'builder') setConvertError(msg);
+      else setModalMetaError(msg);
+      return;
+    }
+
+    if (ext.endsWith('.txt') || ext.endsWith('.md') || mimeLower === 'text/plain' || mimeLower === 'text/markdown') {
       const reader = new FileReader();
+      reader.onerror = () => {
+        const msg = `Could not read "${file.name}".`;
+        if (target === 'builder') setConvertError(msg);
+        else setModalMetaError(msg);
+      };
       reader.onload = () => {
         const text = String(reader.result || '').trim().slice(0, 30000);
         if (target === 'builder') {
@@ -422,14 +679,20 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       return;
     }
 
-    if (
-      file.type === 'application/pdf' ||
-      file.type === 'image/png' ||
-      file.type === 'image/jpeg' ||
-      file.type === 'image/webp'
-    ) {
-      if (file.size > 8 * 1024 * 1024) {
-        const msg = 'Uploaded passage PDF/image must be under 8 MB.';
+    const isPdf = mimeLower === 'application/pdf' || mimeLower === 'application/x-pdf' || ext.endsWith('.pdf');
+    const isDocx = mimeLower === DOCX_MIME_TYPE || ext.endsWith('.docx');
+    const isImage =
+      mimeLower.startsWith('image/') ||
+      ext.endsWith('.png') ||
+      ext.endsWith('.jpg') ||
+      ext.endsWith('.jpeg') ||
+      ext.endsWith('.webp') ||
+      ext.endsWith('.heic') ||
+      ext.endsWith('.heif');
+
+    if (isPdf || isDocx || isImage) {
+      if (file.size > 12 * 1024 * 1024) {
+        const msg = 'Uploaded passage file must be under 12 MB.';
         if (target === 'builder') setConvertError(msg);
         else setModalMetaError(msg);
         return;
@@ -439,15 +702,15 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       else setModalExtractingPassage(true);
 
       try {
-        const base64 = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => {
-            const resultStr = String(reader.result || '');
-            resolve(resultStr.includes(',') ? resultStr.split(',')[1] : resultStr);
-          };
-          reader.onerror = () => reject(new Error('Could not read passage file.'));
-          reader.readAsDataURL(file);
-        });
+        let base64 = '';
+        let canonicalMime = isPdf ? 'application/pdf' : isDocx ? DOCX_MIME_TYPE : inferImageMimeType(file);
+        if (isImage) {
+          const compressed = await compressImageToBase64(file);
+          base64 = compressed.base64;
+          canonicalMime = compressed.mimeType;
+        } else {
+          base64 = await readFileAsBase64(file, 'passage file');
+        }
 
         const res = await apiFetchWithAuth(
           '/api/extract-passage',
@@ -458,7 +721,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             },
             body: JSON.stringify({
               fileBase64: base64,
-              mimeType: file.type,
+              mimeType: canonicalMime,
+              fileName: file.name,
               subject: target === 'builder' ? examSubject : editingExamMeta?.subject || 'English Language',
             }),
           },
@@ -501,90 +765,38 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       return;
     }
 
-    const unsupported = 'Please upload a TXT, MD, PDF, PNG, JPEG, or WebP file for the comprehension passage.';
+    const unsupported = 'Please upload a TXT, MD, DOCX, PDF, PNG, JPEG, or WebP file for the comprehension passage.';
     if (target === 'builder') setConvertError(unsupported);
     else setModalMetaError(unsupported);
   };
 
   const handleConvertQuestions = async () => {
-    if (!rawQuestionText.trim() && !uploadedFile?.base64) {
-      setConvertError('Paste exam questions or upload a question file first.');
-      return;
-    }
-
-    setConverting(true);
-    setConvertError(null);
-    setConvertNotice(null);
-
-    try {
-      const response = await apiFetchWithAuth(
-        '/api/convert-questions',
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            text: rawQuestionText,
-            fileBase64: uploadedFile?.base64,
-            mimeType: uploadedFile?.mimeType,
-            fileName: uploadedFile?.name,
-            subject: examSubject,
-            classId: examClassId,
-            questionMode,
-          }),
-        },
-        getApiToken,
-        130_000
-      );
-
-      const data = await readApiJson<{
-        questions?: DraftQuestion[];
-        passageTitle?: string;
-        comprehensionPassage?: string;
-        method?: string;
-      }>(response);
-
-      if (!response.ok || !data.questions) {
-        setConvertError(data.error || 'Could not convert questions from the provided content.');
-        setConverting(false);
-        return;
-      }
-
-      const detectedPassage = (data.comprehensionPassage || '').trim();
-      let passageMsg = '';
-      if (detectedPassage && !comprehensionPassage.trim()) {
-        setComprehensionPassage(detectedPassage);
-        if (data.passageTitle && !passageTitle.trim()) {
-          setPassageTitle(data.passageTitle);
-        }
-        passageMsg = ' A comprehension passage was also detected and loaded into the Passage box.';
-      }
-
-      setDraftQuestions(data.questions);
-      setConvertNotice(
-        `Converted ${data.questions.length} questions into CBT format.${passageMsg} Review, adjust answer keys if needed, and publish.`
-      );
-    } catch (err) {
-      setConvertError(err instanceof Error ? err.message : 'Network error during conversion.');
-    } finally {
-      setConverting(false);
-    }
+    await runQuestionConversion({
+      text: rawQuestionText,
+      fileBase64: uploadedFile?.base64,
+      mimeType: uploadedFile?.mimeType,
+      fileName: uploadedFile?.name,
+    });
   };
 
   const handleSaveOrPublishExam = async (status: 'draft' | 'published') => {
-    if (!examTitle.trim()) {
-      setConvertError('Enter an Assessment / Examination Title before saving.');
+    const cleanTitle = examTitle.trim();
+    if (cleanTitle.length < 3) {
+      setConvertError('Enter an Assessment / Examination Title (at least 3 characters) before saving.');
       return;
     }
     if (draftQuestions.length === 0) {
       setConvertError('Convert or add at least 1 question before saving the CBT paper.');
       return;
     }
+    if (draftQuestions.length > 200) {
+      setConvertError('An assessment can contain at most 200 questions.');
+      return;
+    }
     for (let i = 0; i < draftQuestions.length; i++) {
       const q = draftQuestions[i];
-      if (!q.prompt.trim()) {
-        setConvertError(`Question ${i + 1} must have a question prompt.`);
+      if (q.prompt.trim().length < 3) {
+        setConvertError(`Question ${i + 1} prompt must be at least 3 characters long.`);
         return;
       }
       if (q.questionType === 'written') {
@@ -621,6 +833,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       const cleanPassage = comprehensionPassage.trim().slice(0, 30000);
       const cleanPassageTitle = passageTitle.trim().slice(0, 160);
+      const cleanTerm = examTerm.trim().slice(0, 60);
+      const safeTerm = cleanTerm.length >= 2 ? cleanTerm : 'First Term 2026';
+      const cleanSubject = examSubject.trim().slice(0, 80);
+      const safeSubject = cleanSubject.length >= 2 ? cleanSubject : 'General Studies';
+      const safeTeacherName = profile.displayName.trim().slice(0, 100) || 'Faculty';
       const safeMaxMarks = Math.max(
         10,
         Math.min(100, Math.round(Number(examTotalMarks) || getDefaultMarksForAssessment(assessmentType)))
@@ -628,10 +845,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       const batch = writeBatch(db);
       batch.set(examRef, {
-        title: examTitle.trim().slice(0, 160),
-        subject: examSubject.trim().slice(0, 80),
+        title: cleanTitle.slice(0, 160),
+        subject: safeSubject,
         classId: examClassId,
-        term: examTerm.trim().slice(0, 60) || 'First Term 2026',
+        term: safeTerm,
         assessmentType,
         dueDate: examDueDate.trim().slice(0, 40),
         instructions: instructions.trim().slice(0, 1000),
@@ -643,7 +860,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         questionCount: draftQuestions.length,
         status,
         teacherId: profile.uid,
-        teacherName: profile.displayName,
+        teacherName: safeTeacherName,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -652,6 +869,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         const qId = sanitizeId(`q_${idx + 1}`);
         const qRef = doc(db, 'exams', examId, 'questions', qId);
         const isObj = q.questionType === 'obj';
+        const safeCorrectIdx =
+          typeof q.correctIndex === 'number' &&
+          Number.isInteger(q.correctIndex) &&
+          q.correctIndex >= 0 &&
+          q.correctIndex <= 3
+            ? q.correctIndex
+            : 0;
         const cleanAccepted = (q.acceptedAnswers || [])
           .map((a) => a.trim().slice(0, 300))
           .filter(Boolean)
@@ -665,7 +889,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           questionType: q.questionType,
           prompt: q.prompt.trim().slice(0, 2000),
           options: isObj ? q.options.slice(0, 4).map((o) => o.trim().slice(0, 500)) : [],
-          correctIndex: isObj ? q.correctIndex : -1,
+          correctIndex: isObj ? safeCorrectIdx : -1,
           acceptedAnswers: isObj ? [] : cleanAccepted,
           markingScheme: (q.markingScheme || '').trim().slice(0, 2000),
           explanation: (q.explanation || '').trim().slice(0, 1000),
@@ -1050,6 +1274,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     setAddingRoster(true);
     setBsStatusMsg(null);
     try {
+      await ensureClassDocumentExists(bsClassId, profile.uid);
       const normalizedKey = sanitizeId(name.toLowerCase());
       const rosterId = buildRosterId(bsClassId, `name_${normalizedKey}`);
       await setDoc(doc(db, 'rosters', rosterId), {
@@ -1847,7 +2072,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       02. Comprehension / Reading Passage (Optional)
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Upload a passage document (TXT, MD, PDF, PNG, JPEG) or paste text below so students can read the passage directly beside their exam questions.
+                      Upload a passage document (TXT, MD, DOCX, PDF, PNG, JPEG) or paste text below so students can read the passage directly beside their exam questions.
                     </p>
                   </div>
                   {comprehensionPassage.trim() && (
@@ -1872,14 +2097,14 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       Upload Comprehension Passage
                     </p>
                     <p className="text-xs text-slate-500 mt-1 mb-4">
-                      TXT, MD, PDF, PNG, JPEG, or WebP
+                      TXT, MD, DOCX, PDF, PNG, JPEG, or WebP
                     </p>
                     <label className="cursor-pointer px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap">
                       {extractingPassage ? 'Reading Passage...' : 'Choose Passage File'}
                       <input
                         type="file"
                         disabled={extractingPassage}
-                        accept=".txt,.md,.pdf,.png,.jpg,.jpeg,.webp"
+                        accept=".txt,.md,.docx,.pdf,.png,.jpg,.jpeg,.webp,image/*"
                         onChange={(e) => void handlePassageFileUpload(e, 'builder')}
                         className="hidden"
                       />
@@ -1927,7 +2152,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       03. Picture-to-Question, Document Upload, or Paste Text
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Snap or upload photos of textbooks, printed papers, worksheets, or handwritten questions—or upload PDF, TXT, CSV, or JSON files.
+                      Snap or upload photos of textbooks, printed papers, worksheets, or handwritten questions—or upload PDF, DOCX, TXT, CSV, or JSON files.
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -1981,6 +2206,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       Snap Photo
                       <input
                         type="file"
+                        disabled={converting}
                         accept="image/*"
                         capture="environment"
                         onChange={(e) => void handleFileUpload(e)}
@@ -1992,6 +2218,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       Upload Image
                       <input
                         type="file"
+                        disabled={converting}
                         accept="image/*,.heic,.heif"
                         onChange={(e) => void handleFileUpload(e)}
                         className="hidden"
@@ -2029,13 +2256,14 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                           Upload Document or Photo
                         </p>
                         <p className="text-xs text-slate-500 mt-1 mb-4">
-                          PNG, JPEG, WebP, HEIC, PDF, TXT, CSV, JSON
+                          PDF, DOCX, PNG, JPEG, WebP, HEIC, TXT, CSV, JSON
                         </p>
                         <label className="cursor-pointer px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap">
-                          Choose File
+                          {converting ? 'Converting File...' : 'Choose File'}
                           <input
                             type="file"
-                            accept=".txt,.md,.csv,.json,.pdf,.png,.jpg,.jpeg,.webp,.heic,.heif,image/*"
+                            disabled={converting}
+                            accept=".txt,.md,.csv,.json,.docx,.pdf,.png,.jpg,.jpeg,.webp,.heic,.heif,image/*"
                             onChange={(e) => void handleFileUpload(e)}
                             className="hidden"
                           />
@@ -2736,11 +2964,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 </label>
                 <label className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg whitespace-nowrap">
                   <FileText className="w-3.5 h-3.5" />
-                  {modalExtractingPassage ? 'Extracting Text...' : 'Upload Passage File (PDF / Image / TXT)'}
+                  {modalExtractingPassage ? 'Extracting Text...' : 'Upload Passage File (PDF / DOCX / Image / TXT)'}
                   <input
                     type="file"
                     disabled={modalExtractingPassage}
-                    accept=".txt,.md,.pdf,.png,.jpg,.jpeg,.webp"
+                    accept=".txt,.md,.docx,.pdf,.png,.jpg,.jpeg,.webp,image/*"
                     onChange={(e) => void handlePassageFileUpload(e, 'modal')}
                     className="hidden"
                   />

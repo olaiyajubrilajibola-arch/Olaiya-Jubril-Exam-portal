@@ -522,7 +522,8 @@ service cloud.firestore {
             isAdmin()
             || (
               isKnownTeacher(incoming().teacherId)
-              && get(/databases/$(database)/documents/exams/$(examId)).data.teacherId == incoming().teacherId
+              && existsAfter(/databases/$(database)/documents/exams/$(examId))
+              && getAfter(/databases/$(database)/documents/exams/$(examId)).data.teacherId == incoming().teacherId
             )
           );
         allow update: if isValidId(examId)
