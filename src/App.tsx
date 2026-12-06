@@ -22,15 +22,46 @@ import { LoginPortal } from './components/LoginPortal';
 import { StudentDashboard } from './components/StudentDashboard';
 import { TeacherDashboard } from './components/TeacherDashboard';
 import { auth, db } from './firebase';
-import { AcademicClass, UserProfile, UserRole } from './types';
+import { AcademicClass, sanitizeId, UserProfile, UserRole } from './types';
 import {
   fetchNameSessionToken,
+  fetchNameSessionTokenResult,
   fetchWithTimeout,
   isSessionTokenExpiringSoon,
   readApiJson,
 } from './utils/apiClient';
 
 export { fetchNameSessionToken };
+
+function normalizeUserProfile(
+  raw: Partial<UserProfile> | undefined,
+  fallback: { uid: string; displayName?: string; role?: UserRole; classId?: string }
+): UserProfile {
+  const role: UserRole =
+    raw?.role === 'admin' || raw?.role === 'teacher' || raw?.role === 'student'
+      ? raw.role
+      : fallback.role || 'student';
+  const uid =
+    typeof raw?.uid === 'string' && raw.uid.trim().length >= 3
+      ? raw.uid.trim()
+      : fallback.uid;
+  const displayName = (
+    (typeof raw?.displayName === 'string' ? raw.displayName : '') ||
+    fallback.displayName ||
+    'Portal User'
+  )
+    .trim()
+    .slice(0, 100);
+  return {
+    uid,
+    email: typeof raw?.email === 'string' ? raw.email : '',
+    displayName: displayName || 'Portal User',
+    role,
+    classId: typeof raw?.classId === 'string' ? raw.classId : fallback.classId || '',
+    identifier: typeof raw?.identifier === 'string' ? raw.identifier : '',
+    ...(typeof raw?.inviteCode === 'string' ? { inviteCode: raw.inviteCode } : {}),
+  };
+}
 
 const NAME_SESSION_STORAGE_KEY = 'meridian_name_session_v1';
 
@@ -97,6 +128,9 @@ function AppContent() {
   const [reauthError, setReauthError] = useState<string | null>(null);
   const [reauthSubmitting, setReauthSubmitting] = useState(false);
   const adminReauthResolverRef = useRef<((token: string | null) => void) | null>(null);
+  const nameSessionInFlightRef = useRef<Promise<{ token: string | null; error?: string }> | null>(
+    null
+  );
 
   const updateSessionToken = useCallback((nextToken: string | null) => {
     sessionTokenRef.current = nextToken;
@@ -128,16 +162,21 @@ function AppContent() {
         if (!active) return;
 
         if (snap.exists()) {
-          setProfile(snap.data() as UserProfile);
+          setProfile(
+            normalizeUserProfile(snap.data() as Partial<UserProfile>, {
+              uid: saved.uid,
+              displayName: saved.displayName,
+              role: saved.role,
+              classId: saved.classId,
+            })
+          );
         } else {
-          const restored: UserProfile = {
+          const restored: UserProfile = normalizeUserProfile(undefined, {
             uid: saved.uid,
-            email: '',
             displayName: saved.displayName,
             role: saved.role,
-            classId: saved.classId || '',
-            identifier: '',
-          };
+            classId: saved.classId,
+          });
           await setDoc(userRef, {
             ...restored,
             createdAt: serverTimestamp(),
@@ -145,8 +184,8 @@ function AppContent() {
           });
           if (active) setProfile(restored);
         }
-        const freshToken = await fetchNameSessionToken(saved);
-        if (active) updateSessionToken(freshToken);
+        const tokenRes = await fetchNameSessionTokenResult(saved);
+        if (active && tokenRes.token) updateSessionToken(tokenRes.token);
       } catch (err) {
         writeStoredNameSession(null);
         if (active) {
@@ -197,7 +236,14 @@ function AppContent() {
       doc(db, 'users', activeUid),
       (snap) => {
         if (snap.exists()) {
-          setProfile(snap.data() as UserProfile);
+          setProfile((prev) =>
+            normalizeUserProfile(snap.data() as Partial<UserProfile>, {
+              uid: snap.id,
+              displayName: prev?.displayName,
+              role: prev?.role,
+              classId: prev?.classId,
+            })
+          );
         }
       },
       () => {
@@ -268,15 +314,25 @@ function AppContent() {
         return current;
       }
       if (profile && (profile.role === 'teacher' || profile.role === 'student')) {
-        const refreshed = await fetchNameSessionToken({
-          uid: profile.uid,
-          displayName: profile.displayName,
-          role: profile.role,
-        });
-        if (refreshed) {
-          updateSessionToken(refreshed);
+        const safeUid = sanitizeId(profile.uid || `${profile.role === 'teacher' ? 'tch' : 'stu'}_${profile.displayName}`);
+        const safeName = (profile.displayName || 'Portal User').trim().slice(0, 100) || 'Portal User';
+        if (!nameSessionInFlightRef.current) {
+          nameSessionInFlightRef.current = fetchNameSessionTokenResult({
+            uid: safeUid,
+            displayName: safeName,
+            role: profile.role,
+          }).finally(() => {
+            nameSessionInFlightRef.current = null;
+          });
         }
-        return refreshed;
+        const result = await nameSessionInFlightRef.current;
+        if (result.token) {
+          updateSessionToken(result.token);
+          return result.token;
+        }
+        throw new Error(
+          result.error || 'Unable to verify your portal session. Please check your connection and try again.'
+        );
       }
       if (profile && profile.role === 'admin') {
         if (!forceRefresh && current) {
@@ -291,7 +347,13 @@ function AppContent() {
             // Fall through to inline re-auth prompt
           }
         }
-        return promptAdminReauth();
+        const token = await promptAdminReauth();
+        if (!token) {
+          throw new Error(
+            'Administrator session verification was canceled. Try again and confirm your administrator password to continue.'
+          );
+        }
+        return token;
       }
       return null;
     },
@@ -328,7 +390,10 @@ function AppContent() {
         },
         15_000
       );
-      const data = await readApiJson<{ token?: string }>(res);
+      const data = await readApiJson<{
+        token?: string;
+        admin?: { username?: string; displayName?: string };
+      }>(res);
       if (!res.ok || !data.token) {
         setReauthError(data.error || 'Invalid administrator username or password.');
         setReauthSubmitting(false);
@@ -336,6 +401,17 @@ function AppContent() {
       }
 
       updateSessionToken(data.token);
+      if (data.admin?.username || data.admin?.displayName) {
+        setProfile((prev) =>
+          prev
+            ? {
+                ...prev,
+                identifier: data.admin?.username || prev.identifier,
+                displayName: data.admin?.displayName || prev.displayName,
+              }
+            : prev
+        );
+      }
       setShowAdminReauthModal(false);
       setReauthPassword('');
       const resolver = adminReauthResolverRef.current;

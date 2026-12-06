@@ -1855,9 +1855,20 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               </div>
 
               {convertError && (
-                <div className="p-4 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700 flex items-center gap-2.5">
-                  <AlertCircle className="w-4 h-4 shrink-0" />
-                  <span>{convertError}</span>
+                <div className="p-4 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{convertError}</span>
+                  </div>
+                  {(uploadedFile || rawQuestionText.trim()) && !converting && (
+                    <button
+                      type="button"
+                      onClick={handleConvertQuestions}
+                      className="px-3 py-1.5 text-xs font-semibold text-red-800 bg-white border border-red-200 hover:bg-red-100 rounded-md whitespace-nowrap shrink-0"
+                    >
+                      Retry Conversion
+                    </button>
+                  )}
                 </div>
               )}
 

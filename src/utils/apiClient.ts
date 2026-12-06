@@ -1,5 +1,19 @@
 export type ApiTokenGetter = (forceRefresh?: boolean) => Promise<string | null>;
 
+function decodeBase64UrlPayload(segment: string): string {
+  const base64 = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+  const binary = atob(padded);
+  if (typeof TextDecoder !== 'undefined') {
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+  return binary;
+}
+
 export function isSessionTokenExpiringSoon(
   token: string | null | undefined,
   leewayMs = 120_000
@@ -8,9 +22,7 @@ export function isSessionTokenExpiringSoon(
   const parts = token.split('.');
   if (parts.length !== 3 || !parts[1]) return true;
   try {
-    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
-    const decoded = JSON.parse(atob(padded)) as { exp?: unknown };
+    const decoded = JSON.parse(decodeBase64UrlPayload(parts[1])) as { exp?: unknown };
     if (typeof decoded.exp !== 'number') return true;
     return decoded.exp - Date.now() <= leewayMs;
   } catch {
@@ -18,12 +30,14 @@ export function isSessionTokenExpiringSoon(
   }
 }
 
-export async function fetchNameSessionToken(identity: {
+export async function fetchNameSessionTokenResult(identity: {
   uid: string;
   displayName: string;
   role: 'student' | 'teacher';
-}): Promise<string | null> {
-  for (let attempt = 1; attempt <= 2; attempt++) {
+}): Promise<{ token: string | null; error?: string }> {
+  let lastError = 'Unable to reach the session verification server.';
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const controller = new AbortController();
       const timer = window.setTimeout(() => controller.abort(), 15_000);
@@ -38,27 +52,51 @@ export async function fetchNameSessionToken(identity: {
           }),
           signal: controller.signal,
         });
+        const data = await readApiJson<{ token?: string }>(res);
         if (!res.ok) {
-          if (attempt === 1 && res.status >= 500) {
-            await new Promise((r) => setTimeout(r, 400));
+          lastError = data.error || `Session endpoint returned status ${res.status}.`;
+          if (attempt < 3 && (res.status >= 500 || res.status === 429)) {
+            await new Promise((r) => setTimeout(r, attempt === 1 ? 350 : 900));
             continue;
           }
-          return null;
+          return { token: null, error: lastError };
         }
-        const data = (await res.json()) as { token?: string };
-        return typeof data.token === 'string' ? data.token : null;
+        if (typeof data.token === 'string' && data.token.length > 0) {
+          return { token: data.token };
+        }
+        lastError = data.error || 'Server did not return a session token.';
+        if (attempt < 3) {
+          await new Promise((r) => setTimeout(r, attempt === 1 ? 350 : 900));
+          continue;
+        }
+        return { token: null, error: lastError };
       } finally {
         window.clearTimeout(timer);
       }
-    } catch {
-      if (attempt === 1) {
-        await new Promise((r) => setTimeout(r, 400));
+    } catch (err) {
+      lastError =
+        err instanceof DOMException && err.name === 'AbortError'
+          ? 'Session verification request timed out.'
+          : err instanceof Error
+            ? err.message
+            : 'Network error while verifying session.';
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, attempt === 1 ? 350 : 900));
         continue;
       }
-      return null;
+      return { token: null, error: lastError };
     }
   }
-  return null;
+  return { token: null, error: lastError };
+}
+
+export async function fetchNameSessionToken(identity: {
+  uid: string;
+  displayName: string;
+  role: 'student' | 'teacher';
+}): Promise<string | null> {
+  const result = await fetchNameSessionTokenResult(identity);
+  return result.token;
 }
 
 export async function fetchWithTimeout(
@@ -89,12 +127,9 @@ export async function apiFetchWithAuth(
   getApiToken: ApiTokenGetter,
   timeoutMs = 125_000
 ): Promise<Response> {
-  let token = await getApiToken(false);
+  const token = await getApiToken(false);
   if (!token) {
-    token = await getApiToken(true);
-  }
-  if (!token) {
-    throw new Error('Session could not be verified. Please re-enter your credentials to continue.');
+    throw new Error('Your portal session is not active. Please sign in again to continue.');
   }
 
   const doRequest = (authToken: string) => {

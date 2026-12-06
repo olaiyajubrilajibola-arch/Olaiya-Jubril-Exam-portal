@@ -784,27 +784,39 @@ async function startServer() {
   });
 
   app.post('/api/auth/name-session', (req, res) => {
-    const body = req.body as {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       uid?: unknown;
       displayName?: unknown;
       role?: unknown;
     };
-    const uid = typeof body.uid === 'string' ? body.uid.trim() : '';
-    const displayName = typeof body.displayName === 'string' ? body.displayName.trim() : '';
-    const role = body.role;
+    const rawUid = typeof body.uid === 'string' ? body.uid.trim() : '';
+    const rawDisplayName = typeof body.displayName === 'string' ? body.displayName.trim() : '';
+    const rawRole = typeof body.role === 'string' ? body.role.trim().toLowerCase() : '';
+    const role: 'student' | 'teacher' | null =
+      rawRole === 'student' || rawRole === 'teacher' ? rawRole : null;
 
-    if (
-      !/^[a-zA-Z0-9_-]{3,128}$/.test(uid) ||
-      displayName.length < 1 ||
-      displayName.length > 100 ||
-      (role !== 'student' && role !== 'teacher')
-    ) {
+    const displayName = rawDisplayName.slice(0, 100);
+    if (!displayName || !role) {
       res.status(400).json({ error: 'Valid name and role (student or teacher) are required.' });
       return;
     }
 
+    const cleanedUid = rawUid
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 120);
+    const uid =
+      cleanedUid.length >= 3
+        ? cleanedUid
+        : `${role === 'teacher' ? 'tch' : 'stu'}_${
+            displayName
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '_')
+              .replace(/^_+|_+$/g, '') || 'user'
+          }`.slice(0, 120);
+
     const token = issueNameSessionToken({ uid, displayName, role });
-    res.json({ token });
+    res.json({ token, uid, displayName, role });
   });
 
   app.get('/api/admin/auth/status', (_req, res) => {

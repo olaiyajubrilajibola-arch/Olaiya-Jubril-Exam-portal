@@ -145,14 +145,24 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
 
       let profileData: UserProfile;
       if (existingSnap.exists()) {
-        const prev = existingSnap.data() as UserProfile;
+        const prev = existingSnap.data() as Partial<UserProfile>;
         profileData = {
-          ...prev,
+          uid: studentUid,
+          email: typeof prev.email === 'string' ? prev.email : '',
           displayName: cleanName.slice(0, 100),
+          role: 'student',
           classId: selectedClass || prev.classId || 'SS2',
+          identifier: typeof prev.identifier === 'string' ? prev.identifier : '',
         };
-        if (prev.displayName !== profileData.displayName || prev.classId !== profileData.classId) {
+        if (
+          prev.displayName !== profileData.displayName ||
+          prev.classId !== profileData.classId ||
+          prev.role !== 'student' ||
+          prev.uid !== studentUid
+        ) {
           await updateDoc(userRef, {
+            uid: studentUid,
+            role: 'student',
             displayName: profileData.displayName,
             classId: profileData.classId,
             updatedAt: serverTimestamp(),
@@ -237,13 +247,23 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
 
       let profileData: UserProfile;
       if (existingSnap.exists()) {
-        const prev = existingSnap.data() as UserProfile;
+        const prev = existingSnap.data() as Partial<UserProfile>;
         profileData = {
-          ...prev,
+          uid: teacherUid,
+          email: typeof prev.email === 'string' ? prev.email : '',
           displayName: cleanName.slice(0, 100),
+          role: 'teacher',
+          classId: typeof prev.classId === 'string' ? prev.classId : '',
+          identifier: typeof prev.identifier === 'string' ? prev.identifier : '',
         };
-        if (prev.displayName !== profileData.displayName) {
+        if (
+          prev.displayName !== profileData.displayName ||
+          prev.role !== 'teacher' ||
+          prev.uid !== teacherUid
+        ) {
           await updateDoc(userRef, {
+            uid: teacherUid,
+            role: 'teacher',
             displayName: profileData.displayName,
             updatedAt: serverTimestamp(),
           });
