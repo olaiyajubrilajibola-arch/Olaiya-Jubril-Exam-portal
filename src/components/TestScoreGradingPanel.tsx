@@ -32,7 +32,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { db } from '../firebase';
 import {
   AcademicClass,
   AiTestGradingResult,
@@ -51,6 +51,7 @@ import {
   roundScore,
   UserProfile,
 } from '../types';
+import { ApiTokenGetter, apiFetchWithAuth, readApiJson } from '../utils/apiClient';
 import { downloadBroadsheetCsv, groupClassesByCurriculum } from '../utils/schoolData';
 
 export interface LinkedAcademicRecordRow {
@@ -81,7 +82,7 @@ interface TestScoreGradingPanelProps {
   selectedSubject: string;
   onChangeClassId: (code: string) => void;
   onChangeSubject: (subject: string) => void;
-  getApiToken: () => Promise<string | null>;
+  getApiToken: ApiTokenGetter;
   exams?: Exam[];
   attempts: ExamAttempt[];
   rosters?: RosterStudent[];
@@ -595,11 +596,9 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
         `Saved scores for ${row.studentName} and linked to ${selectedClassId} ${selectedSubject} record.`
       );
     } catch (err) {
-      if (err instanceof Error && err.message.includes('must be between 0 and')) {
-        setErrorMsg(err.message);
-      } else {
-        handleFirestoreError(err, OperationType.WRITE, 'broadsheets');
-      }
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Unable to save broadsheet score for this student.'
+      );
     } finally {
       setSavingRowKey(null);
     }
@@ -620,11 +619,9 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
         `Saved ${targets.length} student score record(s) to the ${selectedClassId} ${selectedSubject} broadsheet.`
       );
     } catch (err) {
-      if (err instanceof Error && err.message.includes('must be between 0 and')) {
-        setErrorMsg(err.message);
-      } else {
-        handleFirestoreError(err, OperationType.WRITE, 'broadsheets');
-      }
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Unable to save pending broadsheet scores.'
+      );
     } finally {
       setSavingBatch(false);
     }
@@ -731,33 +728,30 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
     setAiTestResult(null);
 
     try {
-      const idToken = await getApiToken();
-      if (!idToken) {
-        setErrorMsg('Session expired. Please sign in again.');
-        setGradingAi(false);
-        return;
-      }
-
-      const res = await fetch('/api/ai-grade', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
+      const res = await apiFetchWithAuth(
+        '/api/ai-grade',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            mode: 'test_script',
+            subject: selectedSubject,
+            classId: selectedClassId,
+            studentName: activeAiStudent.studentName,
+            rubricOrQuestions: rubricText,
+            studentResponseText,
+            fileBase64: scriptFile?.base64,
+            mimeType: scriptFile?.mimeType,
+            rawMaxMarks,
+          }),
         },
-        body: JSON.stringify({
-          mode: 'test_script',
-          subject: selectedSubject,
-          classId: selectedClassId,
-          studentName: activeAiStudent.studentName,
-          rubricOrQuestions: rubricText,
-          studentResponseText,
-          fileBase64: scriptFile?.base64,
-          mimeType: scriptFile?.mimeType,
-          rawMaxMarks,
-        }),
-      });
+        getApiToken,
+        125_000
+      );
 
-      const data = (await res.json()) as AiTestGradingResult & { error?: string };
+      const data = await readApiJson<AiTestGradingResult>(res);
       if (!res.ok) {
         setErrorMsg(data.error || 'AI grading failed.');
         setGradingAi(false);
@@ -797,7 +791,9 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
         `Applied AI-graded test score (${rounded.toFixed(1)}/30) and feedback to ${activeAiStudent.studentName}'s academic record.`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'broadsheets');
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Could not apply AI-graded test score to broadsheet.'
+      );
     } finally {
       setApplyingAi(false);
     }
@@ -883,10 +879,21 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
         }
       }
 
+      const broadsheetExamScore = Math.max(
+        0,
+        Math.min(
+          70,
+          attemptMaxMarks === 70
+            ? nextExamScore
+            : roundScore((nextExamScore / Math.max(1, attemptMaxMarks)) * 70)
+        )
+      );
+
       if (existingEntry) {
-        const newTotal = roundScore(nextExamScore + existingEntry.testScore);
+        const preservedTestScore = Math.max(0, Math.min(30, roundScore(existingEntry.testScore || 0)));
+        const newTotal = roundScore(broadsheetExamScore + preservedTestScore);
         batch.update(doc(db, 'broadsheets', targetEntryId), {
-          examScore: nextExamScore,
+          examScore: broadsheetExamScore,
           totalScore: newTotal,
           grade: computeGrade(newTotal),
           examRecordedAuto: true,
@@ -894,7 +901,7 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
           updatedAt: serverTimestamp(),
         });
       } else {
-        const newTotal = roundScore(nextExamScore);
+        const newTotal = roundScore(broadsheetExamScore);
         batch.set(doc(db, 'broadsheets', targetEntryId), {
           classId: attempt.classId,
           subject: attempt.subject,
@@ -906,7 +913,7 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
           teacherId: attempt.teacherId || profile.uid,
           examId: attempt.examId || '',
           lastAttemptId: attempt.id,
-          examScore: nextExamScore,
+          examScore: broadsheetExamScore,
           testScore: 0,
           totalScore: newTotal,
           grade: computeGrade(newTotal),
@@ -1016,7 +1023,9 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
         }.`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `attempts/${activeCbtAttempt.id}`);
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Could not save graded CBT assessment score.'
+      );
     } finally {
       setSavingCbtManual(false);
     }
@@ -1086,7 +1095,9 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
         }.`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `attempts/${att.id}`);
+      setErrorMsg(
+        err instanceof Error ? err.message : `Could not save score for ${att.studentName}.`
+      );
     } finally {
       setSavingAttemptId(null);
     }
@@ -1160,11 +1171,9 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
         `Saved teacher-decided scores for ${targets.length} assessment submission(s).`
       );
     } catch (err) {
-      if (err instanceof Error && err.message.includes('must be between 0 and')) {
-        setErrorMsg(err.message);
-      } else {
-        handleFirestoreError(err, OperationType.UPDATE, 'attempts');
-      }
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Unable to save assessment submission edits.'
+      );
     } finally {
       setSavingAttemptSheet(false);
     }
@@ -1173,8 +1182,7 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
   const runAutoGradeRequest = async (
     attempt: ExamAttempt,
     questions: ExamQuestion[],
-    examDoc: Exam | null,
-    idToken: string
+    examDoc: Exam | null
   ) => {
     const maxMarks = attempt.maxMarks || getExamMaxMarks(examDoc);
     const payloadItems = questions.map((q, idx) => ({
@@ -1193,24 +1201,28 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
       studentAnswer: String(attempt.answers[idx] ?? ''),
     }));
 
-    const res = await fetch('/api/auto-grade-cbt', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
+    const res = await apiFetchWithAuth(
+      '/api/auto-grade-cbt',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          subject: attempt.subject,
+          classId: attempt.classId,
+          studentName: attempt.studentName,
+          comprehensionPassage: examDoc?.comprehensionPassage || '',
+          allowAiSemantic: true,
+          maxMarks,
+          items: payloadItems,
+        }),
       },
-      body: JSON.stringify({
-        subject: attempt.subject,
-        classId: attempt.classId,
-        studentName: attempt.studentName,
-        comprehensionPassage: examDoc?.comprehensionPassage || '',
-        allowAiSemantic: true,
-        maxMarks,
-        items: payloadItems,
-      }),
-    });
+      getApiToken,
+      95_000
+    );
 
-    const data = (await res.json()) as {
+    const data = await readApiJson<{
       correctCount: number;
       totalQuestions: number;
       examScore: number;
@@ -1219,8 +1231,7 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
       overallFeedback: string;
       itemPoints: number[];
       itemFeedbacks: string[];
-      error?: string;
-    };
+    }>(res);
 
     if (!res.ok) {
       throw new Error(data.error || 'Automatic CBT grading failed.');
@@ -1239,18 +1250,10 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
     setStatusMsg(null);
 
     try {
-      const idToken = await getApiToken();
-      if (!idToken) {
-        setErrorMsg('Session expired. Please sign in again.');
-        setGradingAi(false);
-        return;
-      }
-
       const data = await runAutoGradeRequest(
         activeCbtAttempt,
         cbtQuestions,
-        cbtExamDoc,
-        idToken
+        cbtExamDoc
       );
 
       setManualPoints(data.itemPoints);
@@ -1293,13 +1296,6 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
     setStatusMsg(null);
 
     try {
-      const idToken = await getApiToken();
-      if (!idToken) {
-        setErrorMsg('Session expired. Please sign in again.');
-        setAutoGradingAll(false);
-        return;
-      }
-
       const questionsCache = new Map<string, ExamQuestion[]>();
       const examDocCache = new Map<string, Exam | null>();
       let gradedCount = 0;
@@ -1331,7 +1327,7 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
           examDocCache.set(att.examId, exDoc);
         }
 
-        const data = await runAutoGradeRequest(att, qs, exDoc, idToken);
+        const data = await runAutoGradeRequest(att, qs, exDoc);
         await persistAttemptAndBroadsheet(att, {
           examScore: data.examScore,
           correctCount: data.correctCount,
@@ -1393,7 +1389,9 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
       }
       setStatusMsg(`Added "${clean}" to the accepted answers key for Question ${qIdx + 1}.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `exams/${q.examId}/questions/${q.id}`);
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Could not add answer variant to question key.'
+      );
     } finally {
       setAddingKeyQuestionId(null);
     }

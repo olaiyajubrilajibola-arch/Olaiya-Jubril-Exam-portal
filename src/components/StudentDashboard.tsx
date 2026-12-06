@@ -30,7 +30,7 @@ import {
   Shield,
   TrendingUp,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { db } from '../firebase';
 import {
   AssessmentType,
   BroadsheetEntry,
@@ -51,6 +51,7 @@ import {
   SubmissionReason,
   UserProfile,
 } from '../types';
+import { ApiTokenGetter, apiFetchWithAuth, readApiJson } from '../utils/apiClient';
 import { formatDuration, formatTimestamp } from '../utils/schoolData';
 import { PrintableResultSlip } from './PrintableResultSlip';
 import { StudentGradeTrendChart } from './StudentGradeTrendChart';
@@ -58,7 +59,7 @@ import { StudentWhiteboard } from './StudentWhiteboard';
 
 interface StudentDashboardProps {
   profile: UserProfile;
-  getApiToken?: () => Promise<string | null>;
+  getApiToken?: ApiTokenGetter;
   onSignOut: () => Promise<void>;
   onSwitchToAdmin?: () => void;
 }
@@ -107,6 +108,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const currentIdxRef = useRef<number>(0);
   const autoSubmitTriggeredRef = useRef<boolean>(false);
   const sessionActiveRef = useRef<boolean>(false);
+  const runningSessionTotalRef = useRef<number>(1);
 
   // Selected Result Slip View
   const [selectedAttempt, setSelectedAttempt] = useState<ExamAttempt | null>(null);
@@ -133,7 +135,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         setExams(list);
         setLoading(false);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'exams')
+      (err) => {
+        console.error('Error syncing exams:', err);
+        setLoading(false);
+      }
     );
 
     const attemptsQuery = query(
@@ -149,7 +154,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         }));
         setAttempts(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'attempts')
+      (err) => {
+        console.error('Error syncing attempts:', err);
+      }
     );
 
     const sessionsQuery = query(
@@ -165,7 +172,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         }));
         setSessions(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'examSessions')
+      (err) => {
+        console.error('Error syncing exam sessions:', err);
+      }
     );
 
     let uidBroadsheets: BroadsheetEntry[] = [];
@@ -190,7 +199,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         }));
         syncBroadsheets();
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'broadsheets')
+      (err) => {
+        console.error('Error syncing broadsheets:', err);
+      }
     );
 
     const broadsheetByNameQuery = query(
@@ -301,13 +312,12 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
       if (exam.autoGrade !== false && hasOpenOrUnmatchedAnswers && getApiToken) {
         try {
-          const token = await getApiToken();
-          if (token) {
-            const res = await fetch('/api/auto-grade-cbt', {
+          const res = await apiFetchWithAuth(
+            '/api/auto-grade-cbt',
+            {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
-                Authorization: `Bearer ${token}`,
               },
               body: JSON.stringify({
                 subject: exam.subject,
@@ -327,28 +337,30 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                   studentAnswer: normalizedAnswers[idx],
                 })),
               }),
-            });
+            },
+            getApiToken,
+            80_000
+          );
 
-            if (res.ok) {
-              const graded = (await res.json()) as {
-                correctCount?: number;
-                examScore?: number;
-                gradedByAi?: boolean;
-                overallFeedback?: string;
-                itemPoints?: number[];
-                itemFeedbacks?: string[];
-              };
-              if (typeof graded.correctCount === 'number' && typeof graded.examScore === 'number') {
-                correctCount = Math.max(0, Math.min(totalQuestions, roundScore(graded.correctCount)));
-                examScore = Math.max(0, Math.min(maxMarks, roundScore(graded.examScore)));
-                gradedByAi = Boolean(graded.gradedByAi);
-                aiFeedback = String(graded.overallFeedback || '').slice(0, 800);
-                if (Array.isArray(graded.itemPoints) && graded.itemPoints.length === totalQuestions) {
-                  itemPoints = graded.itemPoints;
-                }
-                if (Array.isArray(graded.itemFeedbacks) && graded.itemFeedbacks.length === totalQuestions) {
-                  itemFeedbacks = graded.itemFeedbacks.map((f) => String(f || '').slice(0, 260));
-                }
+          if (res.ok) {
+            const graded = await readApiJson<{
+              correctCount?: number;
+              examScore?: number;
+              gradedByAi?: boolean;
+              overallFeedback?: string;
+              itemPoints?: number[];
+              itemFeedbacks?: string[];
+            }>(res);
+            if (typeof graded.correctCount === 'number' && typeof graded.examScore === 'number') {
+              correctCount = Math.max(0, Math.min(totalQuestions, roundScore(graded.correctCount)));
+              examScore = Math.max(0, Math.min(maxMarks, roundScore(graded.examScore)));
+              gradedByAi = Boolean(graded.gradedByAi);
+              aiFeedback = String(graded.overallFeedback || '').slice(0, 800);
+              if (Array.isArray(graded.itemPoints) && graded.itemPoints.length === totalQuestions) {
+                itemPoints = graded.itemPoints;
+              }
+              if (Array.isArray(graded.itemFeedbacks) && graded.itemFeedbacks.length === totalQuestions) {
+                itemFeedbacks = graded.itemFeedbacks.map((f) => String(f || '').slice(0, 260));
               }
             }
           }
@@ -358,6 +370,59 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       }
 
       const attemptId = sanitizeId(`att_${exam.id}_${profile.uid}`);
+      const attemptRef = doc(db, 'attempts', attemptId);
+      const existingAttemptSnap = await getDoc(attemptRef);
+
+      const sessionId = buildExamSessionId(exam.id, profile.uid);
+      const sessionRef = doc(db, 'examSessions', sessionId);
+      const existingSessionSnap = await getDoc(sessionRef);
+      const existingSessionData = existingSessionSnap.exists()
+        ? (existingSessionSnap.data() as Omit<ExamSession, 'id'>)
+        : null;
+      const sessionMaxQ = Math.max(1, existingSessionData?.totalQuestions ?? totalQuestions);
+
+      if (existingAttemptSnap.exists()) {
+        const alreadySaved = {
+          id: existingAttemptSnap.id,
+          ...(existingAttemptSnap.data() as Omit<ExamAttempt, 'id'>),
+        } as ExamAttempt;
+        if (
+          existingSessionData &&
+          (existingSessionData.status === 'in_progress' ||
+            existingSessionData.status === 'closed_by_teacher')
+        ) {
+          try {
+            const answeredCount = Math.min(
+              sessionMaxQ,
+              normalizedAnswers.filter((a) => a.trim().length > 0).length
+            );
+            const flaggedCount = Math.min(sessionMaxQ, flaggedRef.current.filter(Boolean).length);
+            await updateDoc(sessionRef, {
+              status: 'submitted',
+              answeredCount,
+              currentQuestionIndex: Math.min(currentIdxRef.current, sessionMaxQ),
+              flaggedCount,
+              answers: normalizedAnswers,
+              updatedAt: serverTimestamp(),
+            });
+          } catch {
+            // Non-blocking session status cleanup
+          }
+        }
+
+        sessionActiveRef.current = false;
+        setSelectedQuestions(questions);
+        setSelectedAttempt(alreadySaved);
+        setRunningExam(null);
+        setRunningQuestions([]);
+        setShowSubmitModal(false);
+        setShowExamWhiteboard(false);
+        setWhiteboardPages({});
+        setRunnerNotice(null);
+        setSubmissionNotice('Your previous submission for this exam was already recorded.');
+        setActiveTab('results');
+        return;
+      }
 
       const attemptPayload: Omit<ExamAttempt, 'id'> = {
         examId: exam.id,
@@ -404,21 +469,24 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         }
       }
 
-      const sessionId = buildExamSessionId(exam.id, profile.uid);
-      const sessionRef = doc(db, 'examSessions', sessionId);
-      const existingSessionSnap = await getDoc(sessionRef);
-
       const batch = writeBatch(db);
-      batch.set(doc(db, 'attempts', attemptId), attemptPayload);
+      batch.set(attemptRef, attemptPayload);
 
-      if (existingSessionSnap.exists()) {
-        const answeredCount = normalizedAnswers.filter((a) => a.trim().length > 0).length;
-        const flaggedCount = flaggedRef.current.filter(Boolean).length;
+      if (
+        existingSessionData &&
+        (existingSessionData.status === 'in_progress' ||
+          existingSessionData.status === 'closed_by_teacher')
+      ) {
+        const answeredCount = Math.min(
+          sessionMaxQ,
+          normalizedAnswers.filter((a) => a.trim().length > 0).length
+        );
+        const flaggedCount = Math.min(sessionMaxQ, flaggedRef.current.filter(Boolean).length);
         batch.update(sessionRef, {
           status: 'submitted',
           answeredCount,
-          currentQuestionIndex: Math.min(currentIdxRef.current, totalQuestions),
-          flaggedCount: Math.min(flaggedCount, totalQuestions),
+          currentQuestionIndex: Math.min(currentIdxRef.current, sessionMaxQ),
+          flaggedCount,
           answers: normalizedAnswers,
           updatedAt: serverTimestamp(),
         });
@@ -436,17 +504,24 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       }
 
       if (isTermlyExam) {
+        const broadsheetExamScore = Math.max(
+          0,
+          Math.min(
+            70,
+            maxMarks === 70 ? examScore : roundScore((examScore / Math.max(1, maxMarks)) * 70)
+          )
+        );
         const broadsheetId = buildBroadsheetId(exam.classId, exam.subject, studentKey);
         const broadsheetRef = doc(db, 'broadsheets', broadsheetId);
         const existingBroadsheetSnap = await getDoc(broadsheetRef);
 
         if (existingBroadsheetSnap.exists()) {
           const prev = existingBroadsheetSnap.data() as BroadsheetEntry;
-          const preservedTestScore = roundScore(prev.testScore || 0);
-          const newTotal = roundScore(examScore + preservedTestScore);
+          const preservedTestScore = Math.max(0, Math.min(30, roundScore(prev.testScore || 0)));
+          const newTotal = roundScore(broadsheetExamScore + preservedTestScore);
           batch.update(broadsheetRef, {
             studentUid: profile.uid,
-            examScore,
+            examScore: broadsheetExamScore,
             totalScore: newTotal,
             grade: computeGrade(newTotal),
             examId: exam.id,
@@ -467,10 +542,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             teacherId: exam.teacherId,
             examId: exam.id,
             lastAttemptId: attemptId,
-            examScore,
+            examScore: broadsheetExamScore,
             testScore: 0,
-            totalScore: examScore,
-            grade: computeGrade(examScore),
+            totalScore: broadsheetExamScore,
+            grade: computeGrade(broadsheetExamScore),
             examRecordedAuto: true,
             updatedBy: profile.uid,
             createdAt: serverTimestamp(),
@@ -543,7 +618,15 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           closureNote
         );
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, 'attempts_and_broadsheets');
+        console.error('Exam submission error:', err);
+        autoSubmitTriggeredRef.current = false;
+        sessionActiveRef.current = true;
+        setShowSubmitModal(false);
+        setExamError(
+          err instanceof Error
+            ? `Could not save your exam submission yet (${err.message}). Your answers are still safe—please click Retry Submit.`
+            : 'Could not save your exam submission yet. Please check your connection and click Retry Submit.'
+        );
       } finally {
         setSubmittingExam(false);
       }
@@ -579,6 +662,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       (snap) => {
         if (!snap.exists()) return;
         const data = snap.data() as Omit<ExamSession, 'id'>;
+        if (typeof data.totalQuestions === 'number' && data.totalQuestions >= 1) {
+          runningSessionTotalRef.current = data.totalQuestions;
+        }
         if (data.status === 'closed_by_teacher' && !autoSubmitTriggeredRef.current) {
           autoSubmitTriggeredRef.current = true;
           void finalizeAndSubmitExam(true, 'closed_by_teacher', data.closedReason);
@@ -594,7 +680,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           setRunnerNotice('Your teacher extended the time remaining on this exam session.');
         }
       },
-      (err) => handleFirestoreError(err, OperationType.GET, `examSessions/${sessionId}`)
+      (err) => {
+        console.error('Live exam session listener warning:', err);
+        setRunnerNotice('Live session monitoring reconnecting. Your answers remain saved locally.');
+      }
     );
 
     const unsubExam = onSnapshot(
@@ -634,13 +723,17 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       const sanitizedAnswers = runningQuestions.map((_, idx) =>
         String(answers[idx] ?? '').slice(0, 2500)
       );
-      const answeredCount = sanitizedAnswers.filter((a) => a.trim().length > 0).length;
-      const flaggedCount = flagged.filter(Boolean).length;
+      const sessionMaxQ = Math.max(1, runningSessionTotalRef.current || totalQuestions);
+      const answeredCount = Math.min(
+        sessionMaxQ,
+        sanitizedAnswers.filter((a) => a.trim().length > 0).length
+      );
+      const flaggedCount = Math.min(sessionMaxQ, flagged.filter(Boolean).length);
 
       updateDoc(doc(db, 'examSessions', sessionId), {
         answeredCount,
-        currentQuestionIndex: Math.min(currentIdx, totalQuestions),
-        flaggedCount: Math.min(flaggedCount, totalQuestions),
+        currentQuestionIndex: Math.min(currentIdx, sessionMaxQ),
+        flaggedCount,
         answers: sanitizedAnswers,
         updatedAt: serverTimestamp(),
       }).catch(() => {
@@ -686,6 +779,20 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         return;
       }
 
+      const attemptId = sanitizeId(`att_${exam.id}_${profile.uid}`);
+      const existingAttemptSnap = await getDoc(doc(db, 'attempts', attemptId));
+      if (existingAttemptSnap.exists()) {
+        const existingAttempt = {
+          id: existingAttemptSnap.id,
+          ...(existingAttemptSnap.data() as Omit<ExamAttempt, 'id'>),
+        } as ExamAttempt;
+        setSelectedQuestions(loadedQuestions);
+        setSelectedAttempt(existingAttempt);
+        setActiveTab('results');
+        setStartingExamId(null);
+        return;
+      }
+
       const sessionId = buildExamSessionId(exam.id, profile.uid);
       const sessionSnap = await getDoc(doc(db, 'examSessions', sessionId));
       const existingSession = sessionSnap.exists()
@@ -712,6 +819,29 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         return;
       }
 
+      if (
+        existingSession &&
+        existingSession.status === 'in_progress' &&
+        existingSession.endsAtMs <= Date.now()
+      ) {
+        const usedSec = Math.max(
+          0,
+          Math.min(
+            exam.durationMinutes * 60,
+            Math.round((existingSession.endsAtMs - existingSession.startedAtMs) / 1000)
+          )
+        );
+        await submitExamPayload(
+          exam,
+          loadedQuestions,
+          existingSession.answers || [],
+          usedSec,
+          'time_expired'
+        );
+        setStartingExamId(null);
+        return;
+      }
+
       const durationSec = Math.max(60, exam.durationMinutes * 60);
       let initialAnswers = new Array(loadedQuestions.length).fill('');
       let initialIdx = 0;
@@ -719,6 +849,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       let effectiveTotalSec = durationSec;
 
       if (existingSession && existingSession.status === 'in_progress') {
+        runningSessionTotalRef.current = Math.max(1, existingSession.totalQuestions || loadedQuestions.length);
         initialAnswers = loadedQuestions.map((_, i) => String(existingSession.answers[i] ?? ''));
         initialIdx = Math.max(
           0,
@@ -732,6 +863,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       } else {
         const nowMs = Date.now();
         endsAtMs = nowMs + durationSec * 1000;
+        runningSessionTotalRef.current = loadedQuestions.length;
         await setDoc(doc(db, 'examSessions', sessionId), {
           examId: exam.id,
           examTitle: exam.title.slice(0, 160),
@@ -778,7 +910,12 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       setWhiteboardPages({});
       setShowSubmitModal(false);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `examSessions/${exam.id}`);
+      console.error('Failed to start or resume exam session:', err);
+      setExamError(
+        err instanceof Error
+          ? `Could not start exam session (${err.message}). Please try again.`
+          : 'Could not start exam session. Please try again.'
+      );
     } finally {
       setStartingExamId(null);
     }
@@ -927,6 +1064,30 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               >
                 Dismiss
               </button>
+            </div>
+          )}
+          {examError && (
+            <div className="bg-red-50 border-t border-red-200 px-6 py-2.5 text-xs font-medium text-red-800 flex items-center justify-between gap-4">
+              <span>{examError}</span>
+              <div className="flex items-center gap-3 shrink-0">
+                <button
+                  type="button"
+                  disabled={submittingExam}
+                  onClick={() =>
+                    finalizeAndSubmitExam(secondsRemaining <= 0, secondsRemaining <= 0 ? 'time_expired' : 'manual')
+                  }
+                  className="px-3 py-1 bg-red-600 text-white rounded-md hover:bg-red-700 disabled:opacity-60 font-semibold whitespace-nowrap"
+                >
+                  {submittingExam ? 'Retrying...' : 'Retry Submit'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExamError(null)}
+                  className="text-red-700 hover:underline whitespace-nowrap"
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           )}
         </header>

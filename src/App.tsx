@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { signOut } from 'firebase/auth';
 import {
   collection,
@@ -15,13 +15,22 @@ import {
   setDoc,
   where,
 } from 'firebase/firestore';
+import { Eye, EyeOff, Lock } from 'lucide-react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginPortal } from './components/LoginPortal';
 import { StudentDashboard } from './components/StudentDashboard';
 import { TeacherDashboard } from './components/TeacherDashboard';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { auth, db } from './firebase';
 import { AcademicClass, UserProfile, UserRole } from './types';
+import {
+  fetchNameSessionToken,
+  fetchWithTimeout,
+  isSessionTokenExpiringSoon,
+  readApiJson,
+} from './utils/apiClient';
+
+export { fetchNameSessionToken };
 
 const NAME_SESSION_STORAGE_KEY = 'meridian_name_session_v1';
 
@@ -30,29 +39,6 @@ interface StoredNameIdentity {
   displayName: string;
   role: 'student' | 'teacher';
   classId: string;
-}
-
-export async function fetchNameSessionToken(identity: {
-  uid: string;
-  displayName: string;
-  role: 'student' | 'teacher';
-}): Promise<string | null> {
-  try {
-    const res = await fetch('/api/auth/name-session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        uid: identity.uid,
-        displayName: identity.displayName,
-        role: identity.role,
-      }),
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { token?: string };
-    return typeof data.token === 'string' ? data.token : null;
-  } catch {
-    return null;
-  }
 }
 
 function readStoredNameSession(): StoredNameIdentity | null {
@@ -96,11 +82,26 @@ function AppContent() {
   const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const sessionTokenRef = useRef<string | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(false);
   const [availableClasses, setAvailableClasses] = useState<AcademicClass[]>([]);
   const [selectedPortal, setSelectedPortal] = useState<UserRole>('student');
   const [adminWorkspaceMode, setAdminWorkspaceMode] = useState<UserRole>('admin');
   const [authError, setAuthError] = useState<string | null>(null);
+
+  // Non-destructive inline Admin re-auth prompt if an Admin's server session restarts/expires
+  const [showAdminReauthModal, setShowAdminReauthModal] = useState(false);
+  const [reauthUsername, setReauthUsername] = useState('');
+  const [reauthPassword, setReauthPassword] = useState('');
+  const [showReauthPassword, setShowReauthPassword] = useState(false);
+  const [reauthError, setReauthError] = useState<string | null>(null);
+  const [reauthSubmitting, setReauthSubmitting] = useState(false);
+  const adminReauthResolverRef = useRef<((token: string | null) => void) | null>(null);
+
+  const updateSessionToken = useCallback((nextToken: string | null) => {
+    sessionTokenRef.current = nextToken;
+    setSessionToken(nextToken);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -145,12 +146,12 @@ function AppContent() {
           if (active) setProfile(restored);
         }
         const freshToken = await fetchNameSessionToken(saved);
-        if (active) setSessionToken(freshToken);
+        if (active) updateSessionToken(freshToken);
       } catch (err) {
         writeStoredNameSession(null);
         if (active) {
           setProfile(null);
-          setSessionToken(null);
+          updateSessionToken(null);
           setAuthError(
             err instanceof Error
               ? `Could not restore your session: ${err.message}`
@@ -169,7 +170,7 @@ function AppContent() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [updateSessionToken]);
 
   // Subscribe to active classes for LoginPortal class dropdown and all dashboards
   useEffect(() => {
@@ -181,7 +182,9 @@ function AppContent() {
         list.sort((a, b) => a.code.localeCompare(b.code));
         setAvailableClasses(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'classes')
+      (err) => {
+        console.error('Failed to sync classes catalog:', err);
+      }
     );
     return () => unsub();
   }, []);
@@ -217,48 +220,143 @@ function AppContent() {
       } else {
         writeStoredNameSession(null);
       }
-      setSessionToken(issuedToken);
+      updateSessionToken(issuedToken);
       setProfile(loggedInProfile);
       setAdminWorkspaceMode(loggedInProfile.role);
     },
-    []
+    [updateSessionToken]
   );
 
   const handleSignOut = async () => {
     writeStoredNameSession(null);
-    setSessionToken(null);
+    updateSessionToken(null);
     setProfile(null);
     setAdminWorkspaceMode('admin');
+    if (adminReauthResolverRef.current) {
+      adminReauthResolverRef.current(null);
+      adminReauthResolverRef.current = null;
+    }
+    setShowAdminReauthModal(false);
     if (auth.currentUser) {
       await signOut(auth);
     }
   };
 
-  const getApiToken = useCallback(async (): Promise<string | null> => {
-    if (sessionToken) {
-      return sessionToken;
-    }
-    if (profile && (profile.role === 'teacher' || profile.role === 'student')) {
-      const refreshed = await fetchNameSessionToken({
-        uid: profile.uid,
-        displayName: profile.displayName,
-        role: profile.role,
+  const promptAdminReauth = useCallback((): Promise<string | null> => {
+    if (adminReauthResolverRef.current) {
+      return new Promise((resolve) => {
+        const prev = adminReauthResolverRef.current;
+        adminReauthResolverRef.current = (token) => {
+          prev?.(token);
+          resolve(token);
+        };
       });
-      if (refreshed) {
-        setSessionToken(refreshed);
-      }
-      return refreshed;
     }
-    return null;
-  }, [sessionToken, profile]);
+    setReauthUsername(profile?.identifier || '');
+    setReauthPassword('');
+    setReauthError(null);
+    setShowAdminReauthModal(true);
+    return new Promise((resolve) => {
+      adminReauthResolverRef.current = resolve;
+    });
+  }, [profile?.identifier]);
+
+  const getApiToken = useCallback(
+    async (forceRefresh = false): Promise<string | null> => {
+      const current = sessionTokenRef.current ?? sessionToken;
+      if (!forceRefresh && current && !isSessionTokenExpiringSoon(current)) {
+        return current;
+      }
+      if (profile && (profile.role === 'teacher' || profile.role === 'student')) {
+        const refreshed = await fetchNameSessionToken({
+          uid: profile.uid,
+          displayName: profile.displayName,
+          role: profile.role,
+        });
+        if (refreshed) {
+          updateSessionToken(refreshed);
+        }
+        return refreshed;
+      }
+      if (profile && profile.role === 'admin') {
+        if (!forceRefresh && current) {
+          try {
+            const res = await fetchWithTimeout(
+              '/api/admin/auth/me',
+              { headers: { Authorization: `Bearer ${current}` } },
+              10_000
+            );
+            if (res.ok) return current;
+          } catch {
+            // Fall through to inline re-auth prompt
+          }
+        }
+        return promptAdminReauth();
+      }
+      return null;
+    },
+    [sessionToken, profile, updateSessionToken, promptAdminReauth]
+  );
 
   const handleAdminCredentialsUpdated = useCallback(
     (updatedProfile: UserProfile, nextToken: string) => {
-      setSessionToken(nextToken);
+      updateSessionToken(nextToken);
       setProfile(updatedProfile);
     },
-    []
+    [updateSessionToken]
   );
+
+  const handleSubmitAdminReauth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setReauthError(null);
+    if (!reauthUsername.trim() || !reauthPassword) {
+      setReauthError('Enter your administrator username and password.');
+      return;
+    }
+
+    setReauthSubmitting(true);
+    try {
+      const res = await fetchWithTimeout(
+        '/api/admin/auth/login',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: reauthUsername.trim(),
+            password: reauthPassword,
+          }),
+        },
+        15_000
+      );
+      const data = await readApiJson<{ token?: string }>(res);
+      if (!res.ok || !data.token) {
+        setReauthError(data.error || 'Invalid administrator username or password.');
+        setReauthSubmitting(false);
+        return;
+      }
+
+      updateSessionToken(data.token);
+      setShowAdminReauthModal(false);
+      setReauthPassword('');
+      const resolver = adminReauthResolverRef.current;
+      adminReauthResolverRef.current = null;
+      resolver?.(data.token);
+    } catch (err) {
+      setReauthError(
+        err instanceof Error ? err.message : 'Unable to verify administrator credentials.'
+      );
+    } finally {
+      setReauthSubmitting(false);
+    }
+  };
+
+  const handleCancelAdminReauth = () => {
+    setShowAdminReauthModal(false);
+    setReauthPassword('');
+    const resolver = adminReauthResolverRef.current;
+    adminReauthResolverRef.current = null;
+    resolver?.(null);
+  };
 
   if (!authReady || loadingProfile) {
     return (
@@ -283,52 +381,149 @@ function AppContent() {
     );
   }
 
-  if (profile.role === 'admin') {
-    if (adminWorkspaceMode === 'teacher') {
+  const renderDashboard = () => {
+    if (profile.role === 'admin') {
+      if (adminWorkspaceMode === 'teacher') {
+        return (
+          <TeacherDashboard
+            profile={profile}
+            availableClasses={availableClasses}
+            getApiToken={getApiToken}
+            onSignOut={handleSignOut}
+            onSwitchToAdmin={() => setAdminWorkspaceMode('admin')}
+          />
+        );
+      }
+      if (adminWorkspaceMode === 'student') {
+        return (
+          <StudentDashboard
+            profile={{ ...profile, classId: profile.classId || 'SS2' }}
+            getApiToken={getApiToken}
+            onSignOut={handleSignOut}
+            onSwitchToAdmin={() => setAdminWorkspaceMode('admin')}
+          />
+        );
+      }
+      return (
+        <AdminDashboard
+          profile={profile}
+          availableClasses={availableClasses}
+          getApiToken={getApiToken}
+          onCredentialsUpdated={handleAdminCredentialsUpdated}
+          onSignOut={handleSignOut}
+          onSwitchWorkspace={(mode) => setAdminWorkspaceMode(mode)}
+        />
+      );
+    }
+
+    if (profile.role === 'teacher') {
       return (
         <TeacherDashboard
           profile={profile}
           availableClasses={availableClasses}
           getApiToken={getApiToken}
           onSignOut={handleSignOut}
-          onSwitchToAdmin={() => setAdminWorkspaceMode('admin')}
         />
       );
     }
-    if (adminWorkspaceMode === 'student') {
-      return (
-        <StudentDashboard
-          profile={{ ...profile, classId: profile.classId || 'SS2' }}
-          getApiToken={getApiToken}
-          onSignOut={handleSignOut}
-          onSwitchToAdmin={() => setAdminWorkspaceMode('admin')}
-        />
-      );
-    }
-    return (
-      <AdminDashboard
-        profile={profile}
-        availableClasses={availableClasses}
-        getApiToken={getApiToken}
-        onCredentialsUpdated={handleAdminCredentialsUpdated}
-        onSignOut={handleSignOut}
-        onSwitchWorkspace={(mode) => setAdminWorkspaceMode(mode)}
-      />
-    );
-  }
 
-  if (profile.role === 'teacher') {
-    return (
-      <TeacherDashboard
-        profile={profile}
-        availableClasses={availableClasses}
-        getApiToken={getApiToken}
-        onSignOut={handleSignOut}
-      />
-    );
-  }
+    return <StudentDashboard profile={profile} getApiToken={getApiToken} onSignOut={handleSignOut} />;
+  };
 
-  return <StudentDashboard profile={profile} getApiToken={getApiToken} onSignOut={handleSignOut} />;
+  return (
+    <>
+      {renderDashboard()}
+
+      {showAdminReauthModal && (
+        <div className="fixed inset-0 bg-slate-950/50 z-50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSubmitAdminReauth}
+            className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4 shadow-lg"
+          >
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
+                <Lock className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="font-display text-base font-bold text-slate-900">
+                  Confirm Administrator Session
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Re-enter your password to refresh your session without losing your work.
+                </p>
+              </div>
+            </div>
+
+            {reauthError && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+                {reauthError}
+              </div>
+            )}
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Administrator Username
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={reauthUsername}
+                  onChange={(e) => setReauthUsername(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Password
+                </label>
+                <div className="relative">
+                  <input
+                    type={showReauthPassword ? 'text' : 'password'}
+                    required
+                    value={reauthPassword}
+                    onChange={(e) => setReauthPassword(e.target.value)}
+                    className="w-full pl-3 pr-10 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowReauthPassword((prev) => !prev)}
+                    aria-label={showReauthPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  >
+                    {showReauthPassword ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={reauthSubmitting}
+                onClick={handleCancelAdminReauth}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={reauthSubmitting}
+                className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0"
+              >
+                {reauthSubmitting ? 'Verifying...' : 'Resume Session'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </>
+  );
 }
 
 export default function App() {

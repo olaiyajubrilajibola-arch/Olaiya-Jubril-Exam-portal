@@ -28,7 +28,7 @@ import {
   Trash2,
   Users,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { db } from '../firebase';
 import {
   AcademicClass,
   BroadsheetEntry,
@@ -43,6 +43,7 @@ import {
   sanitizeId,
   UserProfile,
 } from '../types';
+import { ApiTokenGetter, apiFetchWithAuth, readApiJson } from '../utils/apiClient';
 import {
   DEFAULT_CLASSES,
   downloadBroadsheetCsv,
@@ -55,7 +56,7 @@ import {
 interface AdminDashboardProps {
   profile: UserProfile;
   availableClasses: AcademicClass[];
-  getApiToken: () => Promise<string | null>;
+  getApiToken: ApiTokenGetter;
   onCredentialsUpdated: (updatedProfile: UserProfile, nextToken: string) => void;
   onSignOut: () => Promise<void>;
   onSwitchWorkspace: (mode: 'admin' | 'teacher' | 'student') => void;
@@ -116,26 +117,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const unsubStudents = onSnapshot(
       query(collection(db, 'users'), where('role', '==', 'student'), where('email', '==', '')),
       (snap) => setStudents(snap.docs.map((d) => d.data() as UserProfile)),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'users')
+      (err) => console.error('Failed to sync students:', err)
     );
 
     const unsubTeachers = onSnapshot(
       query(collection(db, 'users'), where('role', '==', 'teacher'), where('email', '==', '')),
       (snap) => setTeachers(snap.docs.map((d) => d.data() as UserProfile)),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'users')
+      (err) => console.error('Failed to sync teachers:', err)
     );
 
     const unsubExams = onSnapshot(
       query(collection(db, 'exams'), where('status', 'in', ['draft', 'published', 'closed'])),
       (snap) => setExams(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Exam, 'id'>) }))),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'exams')
+      (err) => console.error('Failed to sync exams:', err)
     );
 
     const unsubAttempts = onSnapshot(
       query(collection(db, 'attempts'), where('status', '==', 'submitted')),
       (snap) =>
         setAttempts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) }))),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'attempts')
+      (err) => console.error('Failed to sync attempts:', err)
     );
 
     const unsubBroadsheets = onSnapshot(
@@ -144,7 +145,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setBroadsheets(
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<BroadsheetEntry, 'id'>) }))
         ),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'broadsheets')
+      (err) => console.error('Failed to sync broadsheets:', err)
     );
 
     const unsubRosters = onSnapshot(
@@ -153,7 +154,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setRosters(
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<RosterStudent, 'id'>) }))
         ),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'rosters')
+      (err) => console.error('Failed to sync rosters:', err)
     );
 
     return () => {
@@ -238,7 +239,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setNewClassName('');
       setStatusNotice(`Created class ${code}.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `classes/${code}`);
+      setErrorNotice(err instanceof Error ? err.message : `Could not create class ${code}.`);
     }
   };
 
@@ -263,7 +264,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setRosterName('');
       setStatusNotice(`Enrolled ${cleanName} in ${rosterClassId}.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `rosters/${id}`);
+      setErrorNotice(err instanceof Error ? err.message : `Could not enroll ${cleanName}.`);
     }
   };
 
@@ -312,7 +313,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setExamEdits({});
       setStatusNotice('Saved master broadsheet exam & test scores.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'broadsheets');
+      setErrorNotice(err instanceof Error ? err.message : 'Unable to save broadsheet scores.');
     }
   };
 
@@ -336,30 +337,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     setSavingCredentials(true);
     try {
-      const token = await getApiToken();
-      if (!token) {
-        setErrorNotice('Your administrator session expired. Please sign out and sign back in.');
-        return;
-      }
-
-      const res = await fetch('/api/admin/auth/change-credentials', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+      const res = await apiFetchWithAuth(
+        '/api/admin/auth/change-credentials',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            currentPassword,
+            newUsername: nextUsername.trim(),
+            newDisplayName: nextDisplayName.trim(),
+            newPassword: nextPassword,
+          }),
         },
-        body: JSON.stringify({
-          currentPassword,
-          newUsername: nextUsername.trim(),
-          newDisplayName: nextDisplayName.trim(),
-          newPassword: nextPassword,
-        }),
-      });
-      const data = (await res.json()) as {
-        error?: string;
+        getApiToken,
+        20_000
+      );
+      const data = await readApiJson<{
         token?: string;
         admin?: { uid: string; username: string; displayName: string };
-      };
+      }>(res);
       if (!res.ok || !data.token || !data.admin) {
         setErrorNotice(data.error || 'Could not update administrator credentials.');
         return;

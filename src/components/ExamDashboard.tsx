@@ -24,7 +24,7 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { db } from '../firebase';
 import {
   AssessmentType,
   Exam,
@@ -429,7 +429,9 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
         setActionNotice(`"${exam.title}" moved to draft.`);
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `exams/${exam.id}`);
+      setActionError(
+        err instanceof Error ? err.message : `Could not update status for "${exam.title}".`
+      );
     } finally {
       setBusyActionKey(null);
     }
@@ -450,9 +452,11 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
       const activeSessions = examSessions.filter(
         (s) => s.examId === exam.id && s.status === 'in_progress'
       );
+      const now = Date.now();
       for (const sess of activeSessions) {
+        const baseMs = Math.max(now, sess.endsAtMs);
         batch.update(doc(db, 'examSessions', sess.id), {
-          endsAtMs: sess.endsAtMs + extraMinutes * 60 * 1000,
+          endsAtMs: baseMs + extraMinutes * 60 * 1000,
           updatedAt: serverTimestamp(),
         });
       }
@@ -464,7 +468,9 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
         }).`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `exams/${exam.id}`);
+      setActionError(
+        err instanceof Error ? err.message : `Could not extend time for "${exam.title}".`
+      );
     } finally {
       setBusyActionKey(null);
     }
@@ -491,7 +497,11 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
       setClosingTarget(null);
       setClosureReasonInput('Manually closed by teacher');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `examSessions/${sess.id}`);
+      setActionError(
+        err instanceof Error
+          ? err.message
+          : `Could not close exam session for ${closingTarget.studentName}.`
+      );
     } finally {
       setBusyActionKey(null);
     }
@@ -511,7 +521,11 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
       });
       setActionNotice(`Extended ${row.studentName}'s timer by +${extraMinutes} minutes.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `examSessions/${sess.id}`);
+      setActionError(
+        err instanceof Error
+          ? err.message
+          : `Could not extend timer for ${row.studentName}.`
+      );
     } finally {
       setBusyActionKey(null);
     }
@@ -534,7 +548,11 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
       });
       setActionNotice(`Reopened ${row.studentName}'s exam session so they can resume.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `examSessions/${sess.id}`);
+      setActionError(
+        err instanceof Error
+          ? err.message
+          : `Could not reopen ${row.studentName}'s exam session.`
+      );
     } finally {
       setBusyActionKey(null);
     }
@@ -564,7 +582,9 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
         `Manually closed ${activeSessions.length} active candidate session(s) for "${exam.title}".`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'examSessions');
+      setActionError(
+        err instanceof Error ? err.message : 'Could not close active student sessions.'
+      );
     } finally {
       setBusyActionKey(null);
     }

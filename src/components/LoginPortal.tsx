@@ -17,7 +17,6 @@ import {
   UserCheck,
   UserPlus,
 } from 'lucide-react';
-import { fetchNameSessionToken } from '../App';
 import { db } from '../firebase';
 import {
   AcademicClass,
@@ -27,6 +26,7 @@ import {
   UserProfile,
   UserRole,
 } from '../types';
+import { fetchNameSessionToken, fetchWithTimeout, readApiJson } from '../utils/apiClient';
 import { getMergedClassCatalog, groupClassesByCurriculum, seedDefaultClasses } from '../utils/schoolData';
 
 interface LoginPortalProps {
@@ -104,9 +104,9 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
     let active = true;
     const loadAdminStatus = async () => {
       try {
-        const res = await fetch('/api/admin/auth/status');
+        const res = await fetchWithTimeout('/api/admin/auth/status', {}, 15_000);
         if (!res.ok) return;
-        const data = (await res.json()) as { configured?: boolean };
+        const data = await readApiJson<{ configured?: boolean }>(res);
         if (active) {
           setAdminConfigured(Boolean(data.configured));
         }
@@ -354,20 +354,23 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
     setSavingSetup(true);
     setSetupError(null);
     try {
-      const res = await fetch('/api/admin/auth/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: cleanUsername,
-          password: adminPassword,
-          displayName: adminDisplayName.trim() || cleanUsername,
-        }),
-      });
-      const data = (await res.json()) as {
-        error?: string;
+      const res = await fetchWithTimeout(
+        '/api/admin/auth/register',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: cleanUsername,
+            password: adminPassword,
+            displayName: adminDisplayName.trim() || cleanUsername,
+          }),
+        },
+        15_000
+      );
+      const data = await readApiJson<{
         token?: string;
         admin?: { uid: string; username: string; displayName: string };
-      };
+      }>(res);
       if (!res.ok || !data.token || !data.admin) {
         if (res.status === 409) {
           setAdminConfigured(true);
@@ -401,19 +404,22 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
     setSavingSetup(true);
     setSetupError(null);
     try {
-      const res = await fetch('/api/admin/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: cleanUsername,
-          password: adminPassword,
-        }),
-      });
-      const data = (await res.json()) as {
-        error?: string;
+      const res = await fetchWithTimeout(
+        '/api/admin/auth/login',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: cleanUsername,
+            password: adminPassword,
+          }),
+        },
+        15_000
+      );
+      const data = await readApiJson<{
         token?: string;
         admin?: { uid: string; username: string; displayName: string };
-      };
+      }>(res);
       if (!res.ok || !data.token || !data.admin) {
         if (res.status === 404) {
           setAdminConfigured(false);

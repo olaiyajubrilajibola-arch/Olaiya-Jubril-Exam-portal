@@ -33,12 +33,71 @@ function loadFirebaseApiKey(): string {
 const FIREBASE_WEB_API_KEY = loadFirebaseApiKey();
 void FIREBASE_WEB_API_KEY;
 const NAME_SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-const NAME_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const NAME_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const ADMIN_DATA_DIR = path.resolve(__dirname, '.data');
 const ADMIN_CREDENTIAL_FILE = path.join(ADMIN_DATA_DIR, 'admin-account.json');
 const ADMIN_LOGIN_WINDOW_MS = 5 * 60 * 1000;
 const ADMIN_LOGIN_MAX_ATTEMPTS = 12;
 const adminLoginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function createGeminiClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s. Please try again.`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function generateContentWithRetry(
+  ai: GoogleGenAI,
+  params: Parameters<GoogleGenAI['models']['generateContent']>[0],
+  timeoutMs = 110_000,
+  label = 'AI processing'
+) {
+  const maxAttempts = 2;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await withTimeout(ai.models.generateContent(params), timeoutMs, label);
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+      const isRetryable =
+        attempt < maxAttempts &&
+        (msg.includes('429') ||
+          msg.includes('503') ||
+          msg.includes('unavailable') ||
+          msg.includes('resource_exhausted') ||
+          msg.includes('fetch') ||
+          msg.includes('network') ||
+          msg.includes('econnreset'));
+      if (!isRetryable) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1200 * attempt));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(`${label} failed.`);
+}
 
 interface NameSessionPayload {
   uid: string;
@@ -459,6 +518,12 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
 
+  app.use('/api', (req, res, next) => {
+    res.setTimeout(240_000);
+    req.setTimeout(240_000);
+    next();
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok' });
   });
@@ -807,14 +872,7 @@ async function startServer() {
     }
 
     try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      });
+      const ai = createGeminiClient(apiKey);
 
       const isImageInput = mimeType.startsWith('image/');
 
@@ -863,10 +921,12 @@ async function startServer() {
         parts.push({ text: userPrompt });
       }
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: { parts },
-        config: {
+      const response = await generateContentWithRetry(
+        ai,
+        {
+          model: 'gemini-4-hydrogen',
+          contents: { parts },
+          config: {
           systemInstruction,
           responseMimeType: 'application/json',
           responseSchema: {
@@ -923,7 +983,10 @@ async function startServer() {
             required: ['passageTitle', 'comprehensionPassage', 'questions'],
           },
         },
-      });
+      },
+      120_000,
+      'Question extraction'
+      );
 
       const jsonText = (response.text ?? '{}').trim();
       const parsedObj = JSON.parse(jsonText) as
@@ -1104,18 +1167,13 @@ async function startServer() {
     }
 
     try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      });
+      const ai = createGeminiClient(apiKey);
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
+      const response = await generateContentWithRetry(
+        ai,
+        {
+          model: 'gemini-4-hydrogen',
+          contents: {
           parts: [
             {
               inlineData: {
@@ -1147,7 +1205,10 @@ async function startServer() {
             required: ['passageTitle', 'comprehensionPassage'],
           },
         },
-      });
+      },
+      110_000,
+      'Passage extraction'
+      );
 
       const parsed = JSON.parse((response.text ?? '{}').trim()) as {
         passageTitle?: string;
@@ -1347,22 +1408,17 @@ async function startServer() {
     const apiKey = process.env.GEMINI_API_KEY;
     if (allowAiSemantic && aiQueue.length > 0 && apiKey) {
       try {
-        const ai = new GoogleGenAI({
-          apiKey,
-          httpOptions: {
-            headers: {
-              'User-Agent': 'aistudio-build',
-            },
-          },
-        });
+        const ai = createGeminiClient(apiKey);
 
         const passageBlock = comprehensionPassage
           ? `COMPREHENSION PASSAGE:\n${comprehensionPassage}\n\n`
           : '';
 
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: {
+        const response = await generateContentWithRetry(
+          ai,
+          {
+            model: 'gemini-4-hydrogen',
+            contents: {
             parts: [
               {
                 text:
@@ -1415,7 +1471,10 @@ async function startServer() {
               required: ['overallFeedback', 'items'],
             },
           },
-        });
+        },
+        75_000,
+        'CBT auto-grading'
+        );
 
         const parsed = JSON.parse((response.text ?? '{}').trim()) as {
           overallFeedback?: string;
@@ -1515,14 +1574,7 @@ async function startServer() {
       return;
     }
 
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+    const ai = createGeminiClient(apiKey);
 
     if (mode === 'cbt_review') {
       const rawItems = Array.isArray(body.cbtItems) ? body.cbtItems : [];
@@ -1558,9 +1610,11 @@ async function startServer() {
       };
 
       try {
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: {
+        const response = await generateContentWithRetry(
+          ai,
+          {
+            model: 'gemini-4-hydrogen',
+            contents: {
             parts: [
               {
                 text:
@@ -1616,7 +1670,10 @@ async function startServer() {
               required: ['overallFeedback', 'summaryRemark', 'items'],
             },
           },
-        });
+        },
+        110_000,
+        'AI CBT review grading'
+        );
 
         const parsed = JSON.parse((response.text ?? '{}').trim()) as {
           overallFeedback?: string;
@@ -1713,10 +1770,12 @@ async function startServer() {
 
       parts.push({ text: promptText });
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: { parts },
-        config: {
+      const response = await generateContentWithRetry(
+        ai,
+        {
+          model: 'gemini-4-hydrogen',
+          contents: { parts },
+          config: {
           systemInstruction:
             `You are an experienced school teacher grading a student's Continuous Assessment test worth ${rawMaxMarks} raw marks (which scales to the 30% Test component). ` +
             'Grade every question or rubric criterion fairly, award partial credit where appropriate, ensure the sum of marksAwarded equals rawScore and never exceeds maxMarks, and provide clear, constructive feedback.',
@@ -1763,7 +1822,10 @@ async function startServer() {
             required: ['rawScore', 'overallFeedback', 'summaryRemark', 'breakdown'],
           },
         },
-      });
+      },
+      110_000,
+      'AI test script grading'
+      );
 
       const parsed = JSON.parse((response.text ?? '{}').trim()) as {
         rawScore?: number;
@@ -1814,6 +1876,38 @@ async function startServer() {
     }
   });
 
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (req.path.startsWith('/api/')) {
+        const status =
+          typeof err === 'object' &&
+          err !== null &&
+          'status' in err &&
+          typeof (err as { status?: unknown }).status === 'number'
+            ? (err as { status: number }).status
+            : 500;
+        const message =
+          status === 413
+            ? 'Uploaded file payload is too large (max 25 MB). Please compress or resize the image/PDF and try again.'
+            : err instanceof Error
+              ? err.message
+              : 'Unexpected server error.';
+        res.status(status).json({ error: message });
+        return;
+      }
+      next(err);
+    }
+  );
+
   if (isProduction) {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
@@ -1829,9 +1923,12 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Meridian CBT server running on http://0.0.0.0:${PORT}`);
   });
+  httpServer.requestTimeout = 240_000;
+  httpServer.headersTimeout = 65_000;
+  httpServer.keepAliveTimeout = 60_000;
 }
 
 startServer();

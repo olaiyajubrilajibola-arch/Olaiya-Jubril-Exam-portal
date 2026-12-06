@@ -39,7 +39,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { db } from '../firebase';
 import {
   AcademicClass,
   ASSESSMENT_TYPE_OPTIONS,
@@ -63,6 +63,7 @@ import {
   sanitizeId,
   UserProfile,
 } from '../types';
+import { ApiTokenGetter, apiFetchWithAuth, readApiJson } from '../utils/apiClient';
 import {
   downloadBroadsheetCsv,
   ensureClassDocumentExists,
@@ -80,7 +81,7 @@ import {
 interface TeacherDashboardProps {
   profile: UserProfile;
   availableClasses: AcademicClass[];
-  getApiToken: () => Promise<string | null>;
+  getApiToken: ApiTokenGetter;
   onSignOut: () => Promise<void>;
   onSwitchToAdmin?: () => void;
 }
@@ -169,6 +170,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [testRemarkEdits, setTestRemarkEdits] = useState<Record<string, string>>({});
   const [savingBroadsheet, setSavingBroadsheet] = useState(false);
   const [bsStatusMsg, setBsStatusMsg] = useState<string | null>(null);
+  const [examsActionError, setExamsActionError] = useState<string | null>(null);
   const [newStudentName, setNewStudentName] = useState('');
   const [addingRoster, setAddingRoster] = useState(false);
 
@@ -184,7 +186,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         setExams(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Exam, 'id'>) })));
         setLoading(false);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'exams')
+      (err) => {
+        console.error('Failed to sync teacher exams:', err);
+        setLoading(false);
+      }
     );
 
     const attemptsQuery = isAdmin
@@ -197,7 +202,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) }))
         );
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'attempts')
+      (err) => {
+        console.error('Failed to sync attempts:', err);
+      }
     );
 
     const rostersQuery = query(collection(db, 'rosters'), where('isActive', '==', true));
@@ -208,7 +215,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<RosterStudent, 'id'>) }))
         );
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'rosters')
+      (err) => {
+        console.error('Failed to sync rosters:', err);
+      }
     );
 
     const broadsheetQuery = isAdmin
@@ -221,7 +230,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<BroadsheetEntry, 'id'>) }))
         );
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'broadsheets')
+      (err) => {
+        console.error('Failed to sync broadsheets:', err);
+      }
     );
 
     const sessionsQuery = isAdmin
@@ -237,7 +248,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamSession, 'id'>) }))
         );
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'examSessions')
+      (err) => {
+        console.error('Failed to sync exam sessions:', err);
+      }
     );
 
     return () => {
@@ -436,29 +449,27 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           reader.readAsDataURL(file);
         });
 
-        const idToken = await getApiToken();
-        if (!idToken) {
-          throw new Error('Session expired. Please sign in again.');
-        }
-
-        const res = await fetch('/api/extract-passage', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
+        const res = await apiFetchWithAuth(
+          '/api/extract-passage',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              fileBase64: base64,
+              mimeType: file.type,
+              subject: target === 'builder' ? examSubject : editingExamMeta?.subject || 'English Language',
+            }),
           },
-          body: JSON.stringify({
-            fileBase64: base64,
-            mimeType: file.type,
-            subject: target === 'builder' ? examSubject : editingExamMeta?.subject || 'English Language',
-          }),
-        });
+          getApiToken,
+          125_000
+        );
 
-        const data = (await res.json()) as {
+        const data = await readApiJson<{
           passageTitle?: string;
           comprehensionPassage?: string;
-          error?: string;
-        };
+        }>(res);
 
         if (!res.ok || !data.comprehensionPassage) {
           throw new Error(data.error || 'Could not extract readable text from that passage file.');
@@ -506,37 +517,33 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     setConvertNotice(null);
 
     try {
-      const idToken = await getApiToken();
-      if (!idToken) {
-        setConvertError('Session expired. Please sign in again.');
-        setConverting(false);
-        return;
-      }
-
-      const response = await fetch('/api/convert-questions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
+      const response = await apiFetchWithAuth(
+        '/api/convert-questions',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            text: rawQuestionText,
+            fileBase64: uploadedFile?.base64,
+            mimeType: uploadedFile?.mimeType,
+            fileName: uploadedFile?.name,
+            subject: examSubject,
+            classId: examClassId,
+            questionMode,
+          }),
         },
-        body: JSON.stringify({
-          text: rawQuestionText,
-          fileBase64: uploadedFile?.base64,
-          mimeType: uploadedFile?.mimeType,
-          fileName: uploadedFile?.name,
-          subject: examSubject,
-          classId: examClassId,
-          questionMode,
-        }),
-      });
+        getApiToken,
+        130_000
+      );
 
-      const data = (await response.json()) as {
+      const data = await readApiJson<{
         questions?: DraftQuestion[];
         passageTitle?: string;
         comprehensionPassage?: string;
         method?: string;
-        error?: string;
-      };
+      }>(response);
 
       if (!response.ok || !data.questions) {
         setConvertError(data.error || 'Could not convert questions from the provided content.');
@@ -680,7 +687,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       setConvertNotice(null);
       setActiveTab('exams');
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'exams');
+      setConvertError(
+        err instanceof Error ? err.message : 'Unable to save or publish exam. Please try again.'
+      );
     } finally {
       setSavingExam(false);
     }
@@ -707,13 +716,16 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       });
       setEditingExamMeta(null);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `exams/${editingExamMeta.id}`);
+      setModalMetaError(
+        err instanceof Error ? err.message : 'Could not update exam passage or auto-grade settings.'
+      );
     } finally {
       setModalSavingMeta(false);
     }
   };
 
   const handleToggleExamStatus = async (exam: Exam, nextStatus: 'draft' | 'published' | 'closed') => {
+    setExamsActionError(null);
     try {
       const qSnap = await getDocs(
         query(collection(db, 'exams', exam.id, 'questions'), where('examId', '==', exam.id))
@@ -728,11 +740,14 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       });
       await batch.commit();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `exams/${exam.id}`);
+      setExamsActionError(
+        err instanceof Error ? err.message : `Could not update status for "${exam.title}".`
+      );
     }
   };
 
   const handleDeleteExam = async (exam: Exam) => {
+    setExamsActionError(null);
     try {
       const qSnap = await getDocs(
         query(collection(db, 'exams', exam.id, 'questions'), where('examId', '==', exam.id))
@@ -742,7 +757,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       await batch.commit();
       await deleteDoc(doc(db, 'exams', exam.id));
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `exams/${exam.id}`);
+      setExamsActionError(
+        err instanceof Error ? err.message : `Could not delete "${exam.title}".`
+      );
     }
   };
 
@@ -1018,7 +1035,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         setBsStatusMsg(`Saved ${count} score record(s) to the ${bsClassId} ${bsSubject} broadsheet.`);
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'broadsheets');
+      setBsStatusMsg(
+        err instanceof Error ? err.message : 'Unable to save broadsheet changes. Please try again.'
+      );
     } finally {
       setSavingBroadsheet(false);
     }
@@ -1045,7 +1064,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       });
       setBsStatusMsg(`Added ${name} to ${bsClassId} class roster.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'rosters');
+      setBsStatusMsg(
+        err instanceof Error ? err.message : 'Unable to enroll student to class roster.'
+      );
     } finally {
       setAddingRoster(false);
     }
@@ -1301,6 +1322,19 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                   </p>
                 </div>
               </div>
+
+              {examsActionError && (
+                <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs sm:text-sm text-red-700 flex items-center justify-between gap-4">
+                  <span>{examsActionError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setExamsActionError(null)}
+                    className="text-xs font-medium underline shrink-0"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
 
               {loading ? (
                 <div className="bg-white border border-slate-200 rounded-xl p-8 text-sm text-slate-500">
