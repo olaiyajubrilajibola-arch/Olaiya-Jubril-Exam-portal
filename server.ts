@@ -293,11 +293,12 @@ function normalizeGapAnswerServer(val: string): string {
 }
 
 interface ParsedQuestion {
-  questionType: 'obj' | 'fill_in_gap';
+  questionType: 'obj' | 'fill_in_gap' | 'written';
   prompt: string;
   options: string[];
   correctIndex: number;
   acceptedAnswers: string[];
+  markingScheme: string;
   explanation: string;
 }
 
@@ -316,6 +317,7 @@ function tryStructuredParse(rawText: string, fileName?: string): ParsedQuestion[
             if (!prompt) return null;
 
             const explicitType = String(item.questionType ?? item.type ?? '').toLowerCase();
+            const markingScheme = String(item.markingScheme ?? item.rubric ?? '').trim().slice(0, 2000);
             const rawOpts = Array.isArray(item.options)
               ? item.options.map((o) => String(o).trim()).filter(Boolean)
               : [
@@ -324,6 +326,30 @@ function tryStructuredParse(rawText: string, fileName?: string): ParsedQuestion[
                   String(item.optionC ?? item.c ?? item.C ?? '').trim(),
                   String(item.optionD ?? item.d ?? item.D ?? '').trim(),
                 ].filter(Boolean);
+
+            const isWritten =
+              explicitType === 'written' ||
+              explicitType === 'essay' ||
+              explicitType === 'theory' ||
+              explicitType === 'short_answer';
+
+            if (isWritten) {
+              const rawAccepted = Array.isArray(item.acceptedAnswers)
+                ? item.acceptedAnswers.map((a) => String(a).trim()).filter(Boolean)
+                : String(item.answer ?? item.keywords ?? '')
+                    .split(',')
+                    .map((a) => a.trim())
+                    .filter(Boolean);
+              return {
+                questionType: 'written',
+                prompt,
+                options: [],
+                correctIndex: -1,
+                acceptedAnswers: rawAccepted.slice(0, 10),
+                markingScheme: markingScheme || rawAccepted.join('; '),
+                explanation: String(item.explanation ?? '').trim(),
+              };
+            }
 
             const isGap =
               explicitType === 'fill_in_gap' ||
@@ -345,6 +371,7 @@ function tryStructuredParse(rawText: string, fileName?: string): ParsedQuestion[
                 options: [],
                 correctIndex: -1,
                 acceptedAnswers: rawAccepted.slice(0, 10),
+                markingScheme,
                 explanation: String(item.explanation ?? '').trim(),
               };
             }
@@ -364,6 +391,7 @@ function tryStructuredParse(rawText: string, fileName?: string): ParsedQuestion[
               options: [rawOpts[0], rawOpts[1], rawOpts[2], rawOpts[3]],
               correctIndex,
               acceptedAnswers: [],
+              markingScheme,
               explanation: String(item.explanation ?? '').trim(),
             };
           })
@@ -392,6 +420,7 @@ function tryStructuredParse(rawText: string, fileName?: string): ParsedQuestion[
             options: [],
             correctIndex: -1,
             acceptedAnswers: cols[5].split('|').map((s) => s.trim()).filter(Boolean).slice(0, 10),
+            markingScheme: cols[7] ?? '',
             explanation: cols[6] ?? '',
           });
         } else if (hasAllOpts) {
@@ -405,6 +434,7 @@ function tryStructuredParse(rawText: string, fileName?: string): ParsedQuestion[
             options: [cols[1], cols[2], cols[3], cols[4]],
             correctIndex,
             acceptedAnswers: [],
+            markingScheme: cols[7] ?? '',
             explanation: cols[6] ?? '',
           });
         }
@@ -421,11 +451,13 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/png',
   'image/jpeg',
   'image/webp',
+  'image/heic',
+  'image/heif',
 ]);
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '12mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok' });
@@ -736,17 +768,19 @@ async function startServer() {
     const subject = typeof body.subject === 'string' ? body.subject : 'General';
     const classId = typeof body.classId === 'string' ? body.classId : '';
     const questionMode =
-      body.questionMode === 'obj' || body.questionMode === 'fill_in_gap'
+      body.questionMode === 'obj' ||
+      body.questionMode === 'fill_in_gap' ||
+      body.questionMode === 'written'
         ? body.questionMode
         : 'mixed';
 
     if (!text.trim() && !fileBase64) {
-      res.status(400).json({ error: 'Please paste question text or upload a valid question file.' });
+      res.status(400).json({ error: 'Please paste question text or upload a valid question file or photo.' });
       return;
     }
 
     if (fileBase64 && !ALLOWED_MIME_TYPES.has(mimeType)) {
-      res.status(400).json({ error: 'Unsupported binary file type. Upload a PDF, PNG, JPEG, or WebP document.' });
+      res.status(400).json({ error: 'Unsupported binary file type. Upload a PDF, PNG, JPEG, WebP, or HEIC image.' });
       return;
     }
 
@@ -782,22 +816,35 @@ async function startServer() {
         },
       });
 
+      const isImageInput = mimeType.startsWith('image/');
+
       const modeInstruction =
         questionMode === 'fill_in_gap'
-          ? 'Convert ALL questions into Fill-in-the-Gap format (questionType: "fill_in_gap"). Do NOT create A/B/C/D options; set options to [] and correctIndex to -1, and provide acceptedAnswers.'
+          ? 'Convert ALL questions into Fill-in-the-Gap format (questionType: "fill_in_gap"). Set options to [] and correctIndex to -1, provide 1-4 concise acceptedAnswers, and provide a short markingScheme note if helpful.'
           : questionMode === 'obj'
-          ? 'Convert ALL questions into 4-option Objective format (questionType: "obj") with 4 options and correctIndex (0-3).'
-          : 'Auto-detect each question format accurately: if a question has A/B/C/D options, output questionType: "obj" with 4 options, correctIndex (0-3), and acceptedAnswers: []. If a question is a fill-in-the-gap, short-answer, or blank-completion question without options (or marked with blanks like ____), output questionType: "fill_in_gap" with options: [], correctIndex: -1, and acceptedAnswers (list of 1-4 concise acceptable answers).';
+          ? 'Convert ALL questions into 4-option Objective format (questionType: "obj") with 4 options and correctIndex (0-3), acceptedAnswers: [], and markingScheme: "".'
+          : questionMode === 'written'
+          ? 'Convert ALL questions into Written / Free-Response format (questionType: "written") with options: [], correctIndex: -1, acceptedAnswers: [] (or 1-4 core keywords), and a detailed markingScheme listing the key points and acceptable concepts required for grading.'
+          : 'Auto-detect each question format accurately: (1) if a question has A/B/C/D options, output questionType: "obj" with 4 options, correctIndex (0-3), acceptedAnswers: [], markingScheme: ""; (2) if a question is a blank-completion / single-word or short phrase gap question (e.g. contains ____), output questionType: "fill_in_gap" with options: [], correctIndex: -1, acceptedAnswers (1-4 valid short answers), and markingScheme: ""; (3) if a question asks students to explain, describe, discuss, state reasons, compare, solve step-by-step, or write a sentence/paragraph response, output questionType: "written" with options: [], correctIndex: -1, acceptedAnswers: [1-3 key concepts], and a clear markingScheme describing the scoring criteria and expected key points.';
+
+      const pictureGuidance = isImageInput
+        ? ' This input is a PICTURE/PHOTO/SCAN (which may show a printed worksheet, textbook page, whiteboard, or handwritten questions). Carefully transcribe all text, mathematical notation, chemical formulas, and tables accurately. If a question refers to a diagram, graph, or figure in the image, include a clear concise description of the visual details inside the question prompt so students can answer it cleanly in the CBT.'
+        : '';
 
       const systemInstruction =
-        'You are an academic exam parser. Extract any shared comprehension or reading passage AND every question from the provided teacher document into clean structured CBT JSON supporting Objective (OBJ) and Fill-in-the-Gap formats. ' +
-        'If the source includes a reading passage, comprehension text, story, or poem before or alongside the questions, copy its complete, verbatim readable text (preserving paragraph breaks) into comprehensionPassage and a short heading into passageTitle; otherwise set both to "". ' +
+        'You are an academic exam parser. Extract any shared comprehension or reading passage AND every question from the provided teacher document or picture into clean structured CBT JSON supporting Objective (obj), Fill-in-the-Gap (fill_in_gap), and Written Free-Response (written) formats.' +
+        pictureGuidance +
+        ' If the source includes a reading passage, comprehension text, story, or poem before or alongside the questions, copy its complete verbatim readable text (preserving paragraph breaks) into comprehensionPassage and a short heading into passageTitle; otherwise set both to "". ' +
         modeInstruction +
-        ' Each question item MUST include: questionType ("obj" or "fill_in_gap"), prompt (clean question text without leading numbers like "1."), options (4 clean choice strings for "obj", or [] for "fill_in_gap"), ' +
-        'correctIndex (0-3 for "obj", or -1 for "fill_in_gap"), acceptedAnswers (1-4 valid answer strings for "fill_in_gap", or [] for "obj"), and explanation (1 concise sentence). ' +
+        ' Each question item MUST include: questionType ("obj", "fill_in_gap", or "written"), prompt (clean question text without leading numbers like "1."), options (4 choice strings for "obj", or [] otherwise), ' +
+        'correctIndex (0-3 for "obj", or -1 otherwise), acceptedAnswers (1-4 short answers for "fill_in_gap", optional keywords for "written", or [] for "obj"), markingScheme (clear rubric/scoring key points especially for "written" questions, or "" if none), and explanation (1 concise sentence). ' +
         'Do not invent unrelated questions; faithfully extract all questions present in the input.';
 
-      const userPrompt = `Subject: ${subject}${classId ? ` | Class: ${classId}` : ''} | Requested Mode: ${questionMode}\nExtract any comprehension passage and convert the uploaded exam material into structured CBT questions.`;
+      const userPrompt = `Subject: ${subject}${classId ? ` | Class: ${classId}` : ''} | Requested Mode: ${questionMode}\n${
+        isImageInput
+          ? 'Analyze this uploaded picture/photo and convert every visible question (plus any reading passage or marking scheme) into structured CBT questions.'
+          : 'Extract any comprehension passage and convert the uploaded exam material into structured CBT questions.'
+      }`;
 
       const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
       if (fileBase64) {
@@ -840,7 +887,7 @@ async function startServer() {
                   properties: {
                     questionType: {
                       type: Type.STRING,
-                      description: 'Either "obj" for multiple-choice or "fill_in_gap" for fill-in-the-gap.',
+                      description: 'One of "obj", "fill_in_gap", or "written".',
                     },
                     prompt: {
                       type: Type.STRING,
@@ -849,23 +896,27 @@ async function startServer() {
                     options: {
                       type: Type.ARRAY,
                       items: { type: Type.STRING },
-                      description: '4 answer choices for "obj", or empty array [] for "fill_in_gap".',
+                      description: '4 answer choices for "obj", or empty array [] for "fill_in_gap" and "written".',
                     },
                     correctIndex: {
                       type: Type.INTEGER,
-                      description: '0-based index (0-3) for "obj", or -1 for "fill_in_gap".',
+                      description: '0-based index (0-3) for "obj", or -1 for "fill_in_gap" and "written".',
                     },
                     acceptedAnswers: {
                       type: Type.ARRAY,
                       items: { type: Type.STRING },
-                      description: 'Accepted short-text answers for "fill_in_gap", or [] for "obj".',
+                      description: 'Accepted short answers for "fill_in_gap", optional key terms for "written", or [] for "obj".',
+                    },
+                    markingScheme: {
+                      type: Type.STRING,
+                      description: 'Key marking points and acceptable equivalence criteria for "written" or "fill_in_gap" grading.',
                     },
                     explanation: {
                       type: Type.STRING,
                       description: 'Brief explanation for why the answer is correct.',
                     },
                   },
-                  required: ['questionType', 'prompt', 'options', 'correctIndex', 'acceptedAnswers', 'explanation'],
+                  required: ['questionType', 'prompt', 'options', 'correctIndex', 'acceptedAnswers', 'markingScheme', 'explanation'],
                 },
               },
             },
@@ -885,6 +936,7 @@ async function startServer() {
               options?: string[];
               correctIndex?: number;
               acceptedAnswers?: string[];
+              markingScheme?: string;
               explanation?: string;
             }>;
           }
@@ -894,6 +946,7 @@ async function startServer() {
             options?: string[];
             correctIndex?: number;
             acceptedAnswers?: string[];
+            markingScheme?: string;
             explanation?: string;
           }>;
 
@@ -916,6 +969,27 @@ async function startServer() {
           const accepted = Array.isArray(q.acceptedAnswers)
             ? q.acceptedAnswers.map((a) => String(a).trim()).filter(Boolean)
             : [];
+          const markingScheme = String(q.markingScheme ?? '').trim().slice(0, 2000);
+
+          const wantsWritten =
+            questionMode === 'written' ||
+            (questionMode === 'mixed' && q.questionType === 'written');
+
+          if (wantsWritten) {
+            return {
+              questionType: 'written',
+              prompt: prompt.slice(0, 2000),
+              options: [],
+              correctIndex: -1,
+              acceptedAnswers: accepted.slice(0, 10).map((a) => a.slice(0, 300)),
+              markingScheme:
+                markingScheme ||
+                (accepted.length > 0
+                  ? `Key expected points: ${accepted.join(', ')}`
+                  : String(q.explanation ?? '').trim().slice(0, 1000)),
+              explanation: String(q.explanation ?? '').trim().slice(0, 1000),
+            };
+          }
 
           const wantsGap =
             questionMode === 'fill_in_gap' ||
@@ -934,6 +1008,7 @@ async function startServer() {
               options: [],
               correctIndex: -1,
               acceptedAnswers: fallbackAns.slice(0, 10).map((a) => a.slice(0, 300)),
+              markingScheme,
               explanation: String(q.explanation ?? '').trim().slice(0, 1000),
             };
           }
@@ -957,6 +1032,7 @@ async function startServer() {
             ],
             correctIndex: idx,
             acceptedAnswers: [],
+            markingScheme,
             explanation: String(q.explanation ?? '').trim().slice(0, 1000),
           };
         })
@@ -964,7 +1040,7 @@ async function startServer() {
         .slice(0, 200);
 
       if (sanitized.length === 0) {
-        res.status(422).json({ error: 'No valid questions could be extracted from that document.' });
+        res.status(422).json({ error: 'No valid questions could be extracted from that image or document.' });
         return;
       }
 
@@ -1108,6 +1184,7 @@ async function startServer() {
       studentName?: unknown;
       comprehensionPassage?: unknown;
       allowAiSemantic?: unknown;
+      maxMarks?: unknown;
       items?: unknown;
     };
 
@@ -1117,6 +1194,7 @@ async function startServer() {
     const comprehensionPassage =
       typeof body.comprehensionPassage === 'string' ? body.comprehensionPassage.trim().slice(0, 20000) : '';
     const allowAiSemantic = body.allowAiSemantic !== false;
+    const maxMarks = Math.max(10, Math.min(100, Number(body.maxMarks) || 70));
 
     const rawItems = Array.isArray(body.items) ? body.items : [];
     if (rawItems.length === 0) {
@@ -1126,17 +1204,23 @@ async function startServer() {
 
     interface AutoGradeInputItem {
       index: number;
-      questionType: 'obj' | 'fill_in_gap';
+      questionType: 'obj' | 'fill_in_gap' | 'written';
       prompt: string;
       options: string[];
       correctIndex: number;
       acceptedAnswers: string[];
+      markingScheme: string;
       studentAnswer: string;
     }
 
     const normalizedItems: AutoGradeInputItem[] = rawItems.slice(0, 200).map((raw, idx) => {
       const rec = raw as Record<string, unknown>;
-      const qType = rec.questionType === 'fill_in_gap' ? 'fill_in_gap' : 'obj';
+      const qType: 'obj' | 'fill_in_gap' | 'written' =
+        rec.questionType === 'written'
+          ? 'written'
+          : rec.questionType === 'fill_in_gap'
+            ? 'fill_in_gap'
+            : 'obj';
       const opts = Array.isArray(rec.options) ? rec.options.map((o) => String(o ?? '')) : [];
       const acc = Array.isArray(rec.acceptedAnswers)
         ? rec.acceptedAnswers.map((a) => String(a ?? '')).filter(Boolean)
@@ -1148,7 +1232,8 @@ async function startServer() {
         options: opts.slice(0, 4),
         correctIndex: typeof rec.correctIndex === 'number' ? rec.correctIndex : -1,
         acceptedAnswers: acc.slice(0, 10),
-        studentAnswer: String(rec.studentAnswer ?? '').slice(0, 500),
+        markingScheme: String(rec.markingScheme ?? '').slice(0, 2000),
+        studentAnswer: String(rec.studentAnswer ?? '').slice(0, 2500),
       };
     });
 
@@ -1162,7 +1247,9 @@ async function startServer() {
     const gradedMap = new Map<number, GradedResultItem>();
     const aiQueue: Array<{
       index: number;
+      questionType: 'fill_in_gap' | 'written';
       prompt: string;
+      markingScheme: string;
       expectedAnswers: string;
       studentAnswer: string;
     }> = [];
@@ -1181,6 +1268,31 @@ async function startServer() {
             ? 'No option selected.'
             : 'Selected option did not match the answer key.',
         });
+      } else if (item.questionType === 'written') {
+        const typedNorm = normalizeGapAnswerServer(item.studentAnswer);
+        if (!typedNorm) {
+          gradedMap.set(item.index, {
+            index: item.index,
+            verdict: 'incorrect',
+            points: 0,
+            feedback: 'No written response submitted.',
+          });
+        } else {
+          aiQueue.push({
+            index: item.index,
+            questionType: 'written',
+            prompt: item.prompt,
+            markingScheme: item.markingScheme,
+            expectedAnswers: item.acceptedAnswers.join(' / '),
+            studentAnswer: item.studentAnswer.trim(),
+          });
+          gradedMap.set(item.index, {
+            index: item.index,
+            verdict: 'partial',
+            points: 0,
+            feedback: 'Pending teacher or AI marking-scheme review.',
+          });
+        }
       } else {
         const typedNorm = normalizeGapAnswerServer(item.studentAnswer);
         if (!typedNorm) {
@@ -1204,11 +1316,12 @@ async function startServer() {
           } else {
             aiQueue.push({
               index: item.index,
+              questionType: 'fill_in_gap',
               prompt: item.prompt,
+              markingScheme: item.markingScheme,
               expectedAnswers: item.acceptedAnswers.join(' / '),
               studentAnswer: item.studentAnswer.trim(),
             });
-            // Default deterministic fallback in case AI is unavailable
             gradedMap.set(item.index, {
               index: item.index,
               verdict: 'incorrect',
@@ -1222,6 +1335,14 @@ async function startServer() {
 
     let gradedByAi = false;
     let overallFeedback = '';
+
+    const quantizeCorrelationPoints = (raw: number): number => {
+      if (raw >= 0.875) return 1;
+      if (raw >= 0.625) return 0.75;
+      if (raw >= 0.375) return 0.5;
+      if (raw >= 0.15) return 0.25;
+      return 0;
+    };
 
     const apiKey = process.env.GEMINI_API_KEY;
     if (allowAiSemantic && aiQueue.length > 0 && apiKey) {
@@ -1247,23 +1368,26 @@ async function startServer() {
                 text:
                   `Subject: ${subject}${classId ? ` | Class: ${classId}` : ''} | Student: ${studentName}\n` +
                   `${passageBlock}` +
-                  `Evaluate these student fill-in-the-gap / comprehension answers semantically against the prompt, passage (if provided), and expected answer key.\n` +
-                  `Award 1 ("correct") if the student's response conveys the same correct meaning, minor spelling slip, plural/singular form, or valid equivalent phrase; ` +
-                  `0.5 ("partial") if partially accurate or incomplete; 0 ("incorrect") if factually wrong or off-topic.\n\n` +
+                  `Evaluate each student response below by measuring its semantic correlation and conceptual accuracy against the question prompt, markingScheme (when provided), expectedAnswers, and passage (if provided).\n\n` +
+                  `BALANCED GRADING POLICY (CRITICAL):\n` +
+                  `- NOT TOO HARSH: Recognize meaning, synonyms, alternative valid phrasing, units, minor spelling/grammar mistakes, or student-friendly wording that still accurately expresses the concepts in the marking scheme.\n` +
+                  `- NOT TOO LENIENT: Do NOT give full credit to vague guesses, mere restatements of the question prompt, off-topic remarks, or statements that contradict core principles in the marking scheme.\n` +
+                  `- CORRELATION SCALE: Award 1.0 ("correct") if all core marking-scheme concepts correlate accurately; 0.75 ("partial") if most core ideas correlate with minor omission; 0.5 ("partial") if about half of the key marking-scheme ideas correlate; 0.25 ("partial") if only a small valid clue correlates; 0.0 ("incorrect") if factually wrong, irrelevant, or contradictory.\n` +
+                  `- Explain briefly in feedback which marking-scheme points correlated and what was missing.\n\n` +
                   `ITEMS TO AUTO-GRADE:\n${JSON.stringify(aiQueue, null, 2)}`,
               },
             ],
           },
           config: {
             systemInstruction:
-              'You are a fair academic auto-grader evaluating student fill-in-the-gap and reading comprehension responses. Return valid JSON matching the schema.',
+              'You are a balanced academic examiner judging student written and fill-in-the-gap answers against a marking scheme. Detect genuine conceptual correlation without being overly strict on wording or overly lenient on wrong/vague answers. Return valid JSON matching the schema.',
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
               properties: {
                 overallFeedback: {
                   type: Type.STRING,
-                  description: 'Concise 1-2 sentence summary of the student comprehension/gap answers.',
+                  description: 'Concise 1-2 sentence summary of the student responses against the marking scheme.',
                 },
                 items: {
                   type: Type.ARRAY,
@@ -1277,11 +1401,11 @@ async function startServer() {
                       },
                       points: {
                         type: Type.NUMBER,
-                        description: '1 for correct, 0.5 for partial, 0 for incorrect.',
+                        description: 'Calibrated correlation score: 1, 0.75, 0.5, 0.25, or 0.',
                       },
                       feedback: {
                         type: Type.STRING,
-                        description: 'Brief 1-sentence feedback for the student.',
+                        description: 'Brief justification noting matched vs missed marking-scheme points.',
                       },
                     },
                     required: ['index', 'verdict', 'points', 'feedback'],
@@ -1307,14 +1431,14 @@ async function startServer() {
           for (const aiItem of parsed.items) {
             if (typeof aiItem.index !== 'number' || !gradedMap.has(aiItem.index)) continue;
             const rawPts = typeof aiItem.points === 'number' ? aiItem.points : 0;
-            const points = rawPts >= 0.75 ? 1 : rawPts >= 0.25 ? 0.5 : 0;
+            const points = quantizeCorrelationPoints(rawPts);
             const verdict: 'correct' | 'partial' | 'incorrect' =
-              points === 1 ? 'correct' : points === 0.5 ? 'partial' : 'incorrect';
+              points === 1 ? 'correct' : points > 0 ? 'partial' : 'incorrect';
             gradedMap.set(aiItem.index, {
               index: aiItem.index,
               verdict,
               points,
-              feedback: String(aiItem.feedback ?? 'Auto-graded by AI examiner.').trim().slice(0, 260),
+              feedback: String(aiItem.feedback ?? 'Evaluated against marking scheme.').trim().slice(0, 280),
             });
           }
           gradedByAi = true;
@@ -1335,19 +1459,20 @@ async function startServer() {
         }
     );
     const totalPoints =
-      Math.round(orderedItems.reduce((sum, item) => sum + item.points, 0) * 10) / 10;
+      Math.round(orderedItems.reduce((sum, item) => sum + item.points, 0) * 100) / 100;
     const totalQuestions = normalizedItems.length;
-    const examScore = Math.round(((totalPoints / Math.max(1, totalQuestions)) * 70) * 10) / 10;
+    const examScore = Math.round(((totalPoints / Math.max(1, totalQuestions)) * maxMarks) * 10) / 10;
 
     res.json({
-      correctCount: totalPoints,
+      correctCount: Math.round(totalPoints * 10) / 10,
       totalQuestions,
       examScore,
+      maxMarks,
       gradedByAi,
       overallFeedback:
         overallFeedback ||
         (gradedByAi
-          ? 'Objective and comprehension/fill-in-the-gap answers were automatically graded.'
+          ? 'Responses were evaluated against the marking scheme and answer key.'
           : 'Automatically graded against the CBT answer key.'),
       itemPoints: orderedItems.map((i) => i.points),
       itemFeedbacks: orderedItems.map((i) => i.feedback),
@@ -1372,6 +1497,7 @@ async function startServer() {
       fileBase64?: unknown;
       mimeType?: unknown;
       rawMaxMarks?: unknown;
+      maxMarks?: unknown;
       cbtItems?: unknown;
     };
 
@@ -1379,6 +1505,7 @@ async function startServer() {
     const subject = typeof body.subject === 'string' ? body.subject.trim() : 'General';
     const classId = typeof body.classId === 'string' ? body.classId.trim() : '';
     const studentName = typeof body.studentName === 'string' ? body.studentName.trim() : 'Student';
+    const assessmentMaxMarks = Math.max(10, Math.min(100, Number(body.maxMarks) || 70));
 
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
@@ -1406,14 +1533,29 @@ async function startServer() {
 
       const itemsPayload = rawItems.slice(0, 100).map((it, i) => {
         const rec = it as Record<string, unknown>;
+        const qType: 'obj' | 'fill_in_gap' | 'written' =
+          rec.questionType === 'written'
+            ? 'written'
+            : rec.questionType === 'fill_in_gap'
+              ? 'fill_in_gap'
+              : 'obj';
         return {
           index: typeof rec.index === 'number' ? rec.index : i + 1,
-          questionType: rec.questionType === 'fill_in_gap' ? 'fill_in_gap' : 'obj',
+          questionType: qType,
           prompt: String(rec.prompt ?? '').slice(0, 1000),
-          correctAnswer: String(rec.correctAnswer ?? '').slice(0, 500),
-          studentAnswer: String(rec.studentAnswer ?? '').slice(0, 500),
+          correctAnswer: String(rec.correctAnswer ?? '').slice(0, 600),
+          markingScheme: String(rec.markingScheme ?? '').slice(0, 1500),
+          studentAnswer: String(rec.studentAnswer ?? '').slice(0, 2500),
         };
       });
+
+      const quantizePoints = (raw: number): number => {
+        if (raw >= 0.875) return 1;
+        if (raw >= 0.625) return 0.75;
+        if (raw >= 0.375) return 0.5;
+        if (raw >= 0.15) return 0.25;
+        return 0;
+      };
 
       try {
         const response = await ai.models.generateContent({
@@ -1423,16 +1565,19 @@ async function startServer() {
               {
                 text:
                   `Subject: ${subject} | Class: ${classId} | Student: ${studentName}\n` +
-                  `Evaluate each submitted CBT answer below against the question prompt and expected answer key.\n` +
-                  `For Objective (obj) items, exact option matching determines full credit (1) or zero (0).\n` +
-                  `For Fill-in-the-Gap (fill_in_gap) items, grant full credit (1) for semantically equivalent answers (e.g., unit suffixes, minor harmless spelling slips, plural/singular equivalents), partial credit (0.5) if partially right, or 0 if wrong or blank.\n\n` +
+                  `Evaluate each submitted CBT/assessment answer below against the question prompt, markingScheme (when present), and expected answer key.\n` +
+                  `For Objective (obj) items: exact choice match determines 1 or 0.\n` +
+                  `For Fill-in-the-Gap (fill_in_gap) and Written (written) items, judge semantic correlation with the marking scheme using BALANCED FAIRNESS:\n` +
+                  `- Neither overly harsh (accept valid synonyms, equivalent phrasing, reasonable student explanations, units, and minor harmless spelling slips) nor overly lenient (reject off-topic filler, contradictions, or answers missing core concepts).\n` +
+                  `- Award calibrated correlation points: 1.0 (full correlation), 0.75 (strong partial), 0.5 (half credit), 0.25 (minimal valid correlation), or 0 (incorrect/blank).\n` +
+                  `- Note clearly in item feedback which marking-scheme points matched or were missed.\n\n` +
                   `SUBMISSION ITEMS:\n${JSON.stringify(itemsPayload, null, 2)}`,
               },
             ],
           },
           config: {
             systemInstruction:
-              'You are a fair, rigorous academic examiner performing AI-assisted grading of student CBT responses. Return structured JSON matching the schema strictly.',
+              'You are a balanced academic examiner performing marking-scheme correlation grading of student CBT and written responses. Return structured JSON matching the schema strictly.',
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
@@ -1457,11 +1602,11 @@ async function startServer() {
                       },
                       points: {
                         type: Type.NUMBER,
-                        description: 'Points awarded for this item: 1 for correct, 0.5 for partial, 0 for incorrect.',
+                        description: 'Correlation score: 1, 0.75, 0.5, 0.25, or 0.',
                       },
                       feedback: {
                         type: Type.STRING,
-                        description: 'Brief justification for the grade on this item.',
+                        description: 'Specific justification citing marking-scheme correlation.',
                       },
                     },
                     required: ['index', 'verdict', 'points', 'feedback'],
@@ -1487,25 +1632,25 @@ async function startServer() {
         const gradedItems = itemsPayload.map((orig) => {
           const match = (parsed.items || []).find((x) => x.index === orig.index);
           const rawPts = typeof match?.points === 'number' ? match.points : 0;
-          const points = rawPts >= 0.75 ? 1 : rawPts >= 0.25 ? 0.5 : 0;
+          const points = quantizePoints(rawPts);
           const verdict: 'correct' | 'partial' | 'incorrect' =
-            points === 1 ? 'correct' : points === 0.5 ? 'partial' : 'incorrect';
+            points === 1 ? 'correct' : points > 0 ? 'partial' : 'incorrect';
           return {
             index: orig.index,
             verdict,
             points,
-            feedback: String(match?.feedback ?? 'Evaluated by AI examiner.').trim().slice(0, 300),
+            feedback: String(match?.feedback ?? 'Evaluated against marking scheme.').trim().slice(0, 300),
           };
         });
 
         const totalPoints = gradedItems.reduce((sum, item) => sum + item.points, 0);
         const totalQuestions = gradedItems.length;
         const recommendedScoreOutOf70 =
-          Math.round(((totalPoints / Math.max(1, totalQuestions)) * 70) * 10) / 10;
+          Math.round(((totalPoints / Math.max(1, totalQuestions)) * assessmentMaxMarks) * 10) / 10;
 
         res.json({
           mode: 'cbt_review',
-          recommendedCorrectCount: totalPoints,
+          recommendedCorrectCount: Math.round(totalPoints * 10) / 10,
           totalQuestions,
           recommendedScoreOutOf70,
           overallFeedback: String(parsed.overallFeedback ?? '').trim().slice(0, 800),

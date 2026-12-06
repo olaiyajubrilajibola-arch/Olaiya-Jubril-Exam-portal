@@ -152,17 +152,19 @@ service cloud.firestore {
 
     function isValidExam(data) {
       return data.keys().hasAll(['title', 'subject', 'classId', 'term', 'instructions', 'durationMinutes', 'totalMarks', 'questionCount', 'status', 'teacherId', 'teacherName', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['title', 'subject', 'classId', 'term', 'instructions', 'passageTitle', 'comprehensionPassage', 'autoGrade', 'durationMinutes', 'totalMarks', 'questionCount', 'status', 'teacherId', 'teacherName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['title', 'subject', 'classId', 'term', 'assessmentType', 'dueDate', 'instructions', 'passageTitle', 'comprehensionPassage', 'autoGrade', 'durationMinutes', 'totalMarks', 'questionCount', 'status', 'teacherId', 'teacherName', 'createdAt', 'updatedAt'])
         && data.title is string && data.title.size() >= 3 && data.title.size() <= 160
         && data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 80
         && data.classId is string && data.classId.size() >= 2 && data.classId.size() <= 32 && isValidId(data.classId)
         && data.term is string && data.term.size() >= 2 && data.term.size() <= 60
+        && (!('assessmentType' in data) || data.assessmentType in ['termly_exam', 'monthly_assessment', 'weekly_assignment', 'gcse_mock', 'nat5_mock', 'igcse_mock', 'alevel_higher_mock', 'waec_neco_mock', 'sat_ap_mock', 'other_exam'])
+        && (!('dueDate' in data) || (data.dueDate is string && data.dueDate.size() <= 40))
         && data.instructions is string && data.instructions.size() <= 1000
         && (!('passageTitle' in data) || (data.passageTitle is string && data.passageTitle.size() <= 160))
         && (!('comprehensionPassage' in data) || (data.comprehensionPassage is string && data.comprehensionPassage.size() <= 30000))
         && (!('autoGrade' in data) || data.autoGrade is bool)
         && data.durationMinutes is number && data.durationMinutes >= 5 && data.durationMinutes <= 240
-        && data.totalMarks is number && data.totalMarks == 70
+        && data.totalMarks is number && data.totalMarks >= 10 && data.totalMarks <= 100
         && data.questionCount is int && data.questionCount >= 0 && data.questionCount <= 200
         && data.status in ['draft', 'published', 'closed']
         && data.teacherId is string && isValidId(data.teacherId)
@@ -173,12 +175,12 @@ service cloud.firestore {
 
     function isValidQuestion(data, examId) {
       return data.keys().hasAll(['examId', 'teacherId', 'examStatus', 'orderIndex', 'questionType', 'prompt', 'options', 'correctIndex', 'acceptedAnswers', 'explanation', 'createdAt'])
-        && data.keys().hasOnly(['examId', 'teacherId', 'examStatus', 'orderIndex', 'questionType', 'prompt', 'options', 'correctIndex', 'acceptedAnswers', 'explanation', 'createdAt'])
+        && data.keys().hasOnly(['examId', 'teacherId', 'examStatus', 'orderIndex', 'questionType', 'prompt', 'options', 'correctIndex', 'acceptedAnswers', 'markingScheme', 'explanation', 'createdAt'])
         && data.examId is string && data.examId == examId && isValidId(data.examId)
         && data.teacherId is string && isValidId(data.teacherId)
         && data.examStatus in ['draft', 'published', 'closed']
         && data.orderIndex is int && data.orderIndex >= 0 && data.orderIndex <= 200
-        && data.questionType in ['obj', 'fill_in_gap']
+        && data.questionType in ['obj', 'fill_in_gap', 'written']
         && data.prompt is string && data.prompt.size() >= 3 && data.prompt.size() <= 2000
         && (
           (
@@ -198,27 +200,36 @@ service cloud.firestore {
             && data.acceptedAnswers is list && data.acceptedAnswers.size() >= 1 && data.acceptedAnswers.size() <= 10
             && data.acceptedAnswers[0] is string && data.acceptedAnswers[0].size() >= 1 && data.acceptedAnswers[0].size() <= 300
           )
+          || (
+            data.questionType == 'written'
+            && data.options is list && data.options.size() == 0
+            && data.correctIndex is int && data.correctIndex == -1
+            && data.acceptedAnswers is list && data.acceptedAnswers.size() <= 10
+          )
         )
+        && (!('markingScheme' in data) || (data.markingScheme is string && data.markingScheme.size() <= 2000))
         && data.explanation is string && data.explanation.size() <= 1000
         && data.createdAt is timestamp;
     }
 
     function isValidAttempt(data) {
       return data.keys().hasAll(['examId', 'examTitle', 'subject', 'classId', 'term', 'teacherId', 'studentUid', 'studentName', 'admissionNo', 'answers', 'correctCount', 'totalQuestions', 'examScore', 'durationUsedSeconds', 'autoSubmitted', 'status', 'submittedAt'])
-        && data.keys().hasOnly(['examId', 'examTitle', 'subject', 'classId', 'term', 'teacherId', 'studentUid', 'studentName', 'admissionNo', 'answers', 'correctCount', 'totalQuestions', 'examScore', 'durationUsedSeconds', 'autoSubmitted', 'submissionReason', 'gradedByAi', 'aiFeedback', 'itemPoints', 'itemFeedbacks', 'status', 'updatedBy', 'submittedAt'])
+        && data.keys().hasOnly(['examId', 'examTitle', 'subject', 'classId', 'term', 'assessmentType', 'maxMarks', 'teacherId', 'studentUid', 'studentName', 'admissionNo', 'answers', 'correctCount', 'totalQuestions', 'examScore', 'durationUsedSeconds', 'autoSubmitted', 'submissionReason', 'gradedByAi', 'aiFeedback', 'itemPoints', 'itemFeedbacks', 'status', 'updatedBy', 'submittedAt'])
         && data.examId is string && isValidId(data.examId)
         && data.examTitle is string && data.examTitle.size() >= 1 && data.examTitle.size() <= 160
         && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 80
         && data.classId is string && data.classId.size() >= 2 && data.classId.size() <= 32 && isValidId(data.classId)
         && data.term is string && data.term.size() >= 2 && data.term.size() <= 60
+        && (!('assessmentType' in data) || data.assessmentType in ['termly_exam', 'monthly_assessment', 'weekly_assignment', 'gcse_mock', 'nat5_mock', 'igcse_mock', 'alevel_higher_mock', 'waec_neco_mock', 'sat_ap_mock', 'other_exam'])
+        && (!('maxMarks' in data) || (data.maxMarks is number && data.maxMarks >= 10 && data.maxMarks <= 100))
         && data.teacherId is string && isValidId(data.teacherId)
         && data.studentUid is string && isValidId(data.studentUid)
         && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 100
         && data.admissionNo is string && data.admissionNo.size() <= 40
-        && data.answers is list && data.answers.size() >= 1 && data.answers.size() <= 200 && data.answers[0] is string && data.answers[0].size() <= 500
+        && data.answers is list && data.answers.size() >= 1 && data.answers.size() <= 200 && data.answers[0] is string && data.answers[0].size() <= 2500
         && data.totalQuestions is int && data.totalQuestions >= 1 && data.totalQuestions <= 200
         && data.correctCount is number && data.correctCount >= 0 && data.correctCount <= data.totalQuestions
-        && data.examScore is number && data.examScore >= 0 && data.examScore <= 70
+        && data.examScore is number && data.examScore >= 0 && data.examScore <= 100
         && data.durationUsedSeconds is int && data.durationUsedSeconds >= 0 && data.durationUsedSeconds <= 14400
         && data.autoSubmitted is bool
         && (!('submissionReason' in data) || data.submissionReason in ['manual', 'time_expired', 'closed_by_teacher'])
@@ -248,7 +259,7 @@ service cloud.firestore {
         && data.answeredCount is int && data.answeredCount >= 0 && data.answeredCount <= data.totalQuestions
         && data.currentQuestionIndex is int && data.currentQuestionIndex >= 0 && data.currentQuestionIndex <= data.totalQuestions
         && data.flaggedCount is int && data.flaggedCount >= 0 && data.flaggedCount <= data.totalQuestions
-        && data.answers is list && data.answers.size() >= 1 && data.answers.size() <= 200 && data.answers[0] is string && data.answers[0].size() <= 500
+        && data.answers is list && data.answers.size() >= 1 && data.answers.size() <= 200 && data.answers[0] is string && data.answers[0].size() <= 2500
         && data.startedAtMs is number && data.startedAtMs >= 0
         && data.endsAtMs is number && data.endsAtMs >= data.startedAtMs
         && data.closedBy is string && data.closedBy.size() <= 128
@@ -413,7 +424,7 @@ service cloud.firestore {
         && isValidClass(incoming(), classId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && isAdminProfile(incoming().createdBy);
+        && (isAdminProfile(incoming().createdBy) || isKnownTeacher(incoming().createdBy));
       allow update: if isValidId(classId)
         && isValidClass(incoming(), classId)
         && incoming().code == existing().code
@@ -421,7 +432,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'term', 'subjects', 'isActive', 'updatedAt'])
-        && isAdminProfile(existing().createdBy);
+        && (isAdminProfile(existing().createdBy) || isKnownTeacher(existing().createdBy));
       allow delete: if isValidId(classId) && isAdminProfile(existing().createdBy);
     }
 
@@ -487,7 +498,7 @@ service cloud.firestore {
           isAdmin()
           || (
             isKnownTeacher(existing().teacherId)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'subject', 'classId', 'term', 'instructions', 'passageTitle', 'comprehensionPassage', 'autoGrade', 'durationMinutes', 'questionCount', 'status', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'subject', 'classId', 'term', 'assessmentType', 'dueDate', 'instructions', 'passageTitle', 'comprehensionPassage', 'autoGrade', 'durationMinutes', 'totalMarks', 'questionCount', 'status', 'updatedAt'])
           )
         );
       allow delete: if isValidId(examId) && (isAdmin() || isKnownTeacher(existing().teacherId));
@@ -524,7 +535,7 @@ service cloud.firestore {
             isAdmin()
             || (
               isKnownTeacher(existing().teacherId)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['questionType', 'prompt', 'options', 'correctIndex', 'acceptedAnswers', 'explanation', 'orderIndex', 'examStatus'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['questionType', 'prompt', 'options', 'correctIndex', 'acceptedAnswers', 'markingScheme', 'explanation', 'orderIndex', 'examStatus'])
             )
           );
         allow delete: if isValidId(examId) && isValidId(questionId) && (
@@ -664,9 +675,7 @@ service cloud.firestore {
           isAdmin()
           || (
             isKnownTeacher(incoming().teacherId)
-            && incoming().updatedBy == incoming().teacherId
-            && incoming().examScore == 0
-            && incoming().examRecordedAuto == false
+            && (incoming().updatedBy == incoming().teacherId || isAdminProfile(incoming().updatedBy))
           )
           || (
             isKnownStudent(incoming().studentUid)
@@ -691,7 +700,7 @@ service cloud.firestore {
           isAdmin()
           || (
             isAdminProfile(incoming().updatedBy)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['testScore', 'examScore', 'totalScore', 'grade', 'testRemarks', 'testGradedByAi', 'updatedBy', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['testScore', 'examScore', 'totalScore', 'grade', 'examRecordedAuto', 'testRemarks', 'testGradedByAi', 'updatedBy', 'updatedAt'])
           )
           || (
             isKnownTeacher(existing().teacherId)

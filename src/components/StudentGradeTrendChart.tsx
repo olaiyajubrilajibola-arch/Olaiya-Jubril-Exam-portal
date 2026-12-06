@@ -15,6 +15,8 @@ import {
   BroadsheetEntry,
   computeGrade,
   ExamAttempt,
+  getAssessmentTypeLabel,
+  getExamMaxMarks,
   getGradeRemark,
   LetterGrade,
   roundScore,
@@ -183,6 +185,9 @@ export const StudentGradeTrendChart: React.FC<StudentGradeTrendChartProps> = ({
     }
 
     for (const att of attempts) {
+      if (att.assessmentType && att.assessmentType !== 'termly_exam') {
+        continue;
+      }
       const key = `${att.classId}_${att.subject}`;
       const existing = map.get(key);
       const attTime = toMillis(att.submittedAt);
@@ -248,6 +253,16 @@ export const StudentGradeTrendChart: React.FC<StudentGradeTrendChartProps> = ({
     return list.sort((a, b) => (a.timestampMs || 0) - (b.timestampMs || 0) || a.subject.localeCompare(b.subject));
   }, [attempts, broadsheets, sortMode]);
 
+  const continuousAssessments = useMemo(() => {
+    return attempts
+      .filter(
+        (a) =>
+          a.assessmentType === 'weekly_assignment' ||
+          a.assessmentType === 'monthly_assessment'
+      )
+      .sort((a, b) => toMillis(b.submittedAt) - toMillis(a.submittedAt));
+  }, [attempts]);
+
   const summary = useMemo(() => {
     if (subjectPoints.length === 0) {
       return {
@@ -295,7 +310,7 @@ export const StudentGradeTrendChart: React.FC<StudentGradeTrendChartProps> = ({
     );
   }
 
-  if (subjectPoints.length === 0) {
+  if (subjectPoints.length === 0 && continuousAssessments.length === 0) {
     return (
       <section className="no-print bg-white border border-slate-200 rounded-xl p-8 text-center space-y-3">
         <TrendingUp className="w-8 h-8 text-slate-400 mx-auto" />
@@ -303,7 +318,7 @@ export const StudentGradeTrendChart: React.FC<StudentGradeTrendChartProps> = ({
           Subject Grade Trend & 70/30 Breakdown
         </h2>
         <p className="text-sm text-slate-500 max-w-lg mx-auto">
-          Once you submit a CBT exam (70% weight) or your teacher records a Continuous Assessment test score (30% weight), your cross-subject grade trend will appear here.
+          Once you submit a termly CBT exam (70% weight), class test (30% weight), or weekly/monthly assessment, your performance trends will appear here.
         </p>
         {onNavigateToExams && (
           <button
@@ -312,9 +327,73 @@ export const StudentGradeTrendChart: React.FC<StudentGradeTrendChartProps> = ({
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap shrink-0"
           >
             <BookOpen className="w-3.5 h-3.5" />
-            Go to Available Exams
+            Go to Available Assessments
           </button>
         )}
+      </section>
+    );
+  }
+
+  if (subjectPoints.length === 0 && continuousAssessments.length > 0) {
+    return (
+      <section className="no-print bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+        <div>
+          <h2 className="font-display text-lg font-bold text-slate-900">
+            Weekly Assignments & Monthly Assessments
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Track your continuous coursework mastery separately from your 70/30 Termly Examination broadsheet.
+          </p>
+        </div>
+
+        <div className="divide-y divide-slate-100">
+          {continuousAssessments.map((att) => {
+            const maxMarks = att.maxMarks || getExamMaxMarks({ assessmentType: att.assessmentType, totalMarks: att.maxMarks || 0 });
+            const pct = Math.min(100, Math.round((att.examScore / Math.max(1, maxMarks)) * 100));
+            return (
+              <div
+                key={att.id}
+                className="py-3 flex flex-col md:flex-row md:items-center justify-between gap-3"
+              >
+                <div className="min-w-0 md:w-64 shrink-0">
+                  <p className="text-sm font-semibold text-slate-900 truncate">{att.examTitle}</p>
+                  <p className="text-xs text-slate-500">
+                    {att.subject} · {att.classId} · {getAssessmentTypeLabel(att.assessmentType)}
+                  </p>
+                </div>
+
+                <div className="flex-1 min-w-0">
+                  <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-blue-700 transition-all"
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                    {pct}% mastery · {att.correctCount.toFixed(1)}/{att.totalQuestions} questions equivalent
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-between md:justify-end gap-4 shrink-0 tabular-nums">
+                  <span className="font-mono text-sm font-bold text-slate-900">
+                    {att.examScore.toFixed(1)}
+                    <span className="text-xs font-normal text-slate-400"> / {maxMarks}</span>
+                  </span>
+                  {onOpenAttemptSlip && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenAttemptSlip(att)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                    >
+                      <FileCheck2 className="w-3.5 h-3.5" />
+                      Slip
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </section>
     );
   }
@@ -665,6 +744,68 @@ export const StudentGradeTrendChart: React.FC<StudentGradeTrendChartProps> = ({
           ))}
         </div>
       </div>
+
+      {continuousAssessments.length > 0 && (
+        <div className="pt-4 border-t border-slate-100">
+          <div className="flex items-center justify-between gap-4 mb-3">
+            <h3 className="text-xs font-semibold text-slate-700">
+              Weekly Assignments & Monthly Assessments
+            </h3>
+            <span className="text-[11px] text-slate-400">
+              Tracked separately from Termly 70/30 broadsheet
+            </span>
+          </div>
+
+          <div className="divide-y divide-slate-100">
+            {continuousAssessments.map((att) => {
+              const maxMarks = att.maxMarks || getExamMaxMarks({ assessmentType: att.assessmentType, totalMarks: att.maxMarks || 0 });
+              const pct = Math.min(100, Math.round((att.examScore / Math.max(1, maxMarks)) * 100));
+              return (
+                <div
+                  key={att.id}
+                  className="py-3 flex flex-col md:flex-row md:items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 md:w-60 shrink-0">
+                    <p className="text-sm font-semibold text-slate-900 truncate">{att.examTitle}</p>
+                    <p className="text-xs text-slate-500">
+                      {att.subject} · {att.classId} · {getAssessmentTypeLabel(att.assessmentType)}
+                    </p>
+                  </div>
+
+                  <div className="flex-1 min-w-0">
+                    <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-indigo-600 transition-all"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                      {pct}% mastery · {att.gradedByAi ? 'Balanced correlation graded' : 'Auto-graded'}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center justify-between md:justify-end gap-4 shrink-0 tabular-nums">
+                    <span className="font-mono text-sm font-bold text-slate-900">
+                      {att.examScore.toFixed(1)}
+                      <span className="text-xs font-normal text-slate-400"> / {maxMarks}</span>
+                    </span>
+                    {onOpenAttemptSlip && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenAttemptSlip(att)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                      >
+                        <FileCheck2 className="w-3.5 h-3.5" />
+                        Slip
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </section>
   );
 };

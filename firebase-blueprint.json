@@ -249,7 +249,7 @@
     },
     "Exam": {
       "title": "Exam",
-      "description": "Computer-Based Test exam created by a teacher and graded out of 70 marks.",
+      "description": "Computer-Based Test exam, monthly assessment, or weekly assignment created by a teacher.",
       "type": "object",
       "properties": {
         "title": {
@@ -272,6 +272,16 @@
           "type": "string",
           "minLength": 2,
           "maxLength": 60
+        },
+        "assessmentType": {
+          "type": "string",
+          "enum": ["termly_exam", "monthly_assessment", "weekly_assignment", "gcse_mock", "nat5_mock", "igcse_mock", "alevel_higher_mock", "waec_neco_mock", "sat_ap_mock", "other_exam"],
+          "description": "Assessment category: Termly Exam, Monthly Assessment, Weekly Assignment, GCSE Mock Test, NAT5 Mock Test, or other mock/external exam."
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Optional target due date or schedule window."
         },
         "instructions": {
           "type": "string",
@@ -296,7 +306,7 @@
         },
         "totalMarks": {
           "type": "number",
-          "description": "Always 70 for CBT exam component."
+          "description": "Maximum marks for the assessment (e.g. 70 for termly exam, 30 for monthly assessment, 20 for weekly assignment)."
         },
         "questionCount": {
           "type": "number"
@@ -353,8 +363,8 @@
         },
         "questionType": {
           "type": "string",
-          "enum": ["obj", "fill_in_gap"],
-          "description": "Objective multiple-choice (obj) or Fill-in-the-Gap (fill_in_gap)."
+          "enum": ["obj", "fill_in_gap", "written"],
+          "description": "Objective multiple-choice (obj), Fill-in-the-Gap (fill_in_gap), or Written free-response (written)."
         },
         "prompt": {
           "type": "string",
@@ -363,15 +373,20 @@
         },
         "options": {
           "type": "array",
-          "description": "4 choices for obj questions, or empty array for fill_in_gap questions."
+          "description": "4 choices for obj questions, or empty array for fill_in_gap and written questions."
         },
         "correctIndex": {
           "type": "number",
-          "description": "0-based index (0-3) for obj questions, or -1 for fill_in_gap."
+          "description": "0-based index (0-3) for obj questions, or -1 for fill_in_gap and written."
         },
         "acceptedAnswers": {
           "type": "array",
-          "description": "Accepted answer strings for fill_in_gap questions."
+          "description": "Accepted answer strings for fill_in_gap or optional keywords for written questions."
+        },
+        "markingScheme": {
+          "type": "string",
+          "maxLength": 2000,
+          "description": "Teacher marking scheme and key scoring points used for correlation grading."
         },
         "explanation": {
           "type": "string",
@@ -416,6 +431,13 @@
           "minLength": 2,
           "maxLength": 60
         },
+        "assessmentType": {
+          "type": "string",
+          "enum": ["termly_exam", "monthly_assessment", "weekly_assignment", "gcse_mock", "nat5_mock", "igcse_mock", "alevel_higher_mock", "waec_neco_mock", "sat_ap_mock", "other_exam"]
+        },
+        "maxMarks": {
+          "type": "number"
+        },
         "teacherId": {
           "type": "string",
           "minLength": 1,
@@ -439,7 +461,7 @@
         },
         "answers": {
           "type": "array",
-          "description": "Bounded list of student answer strings (option index or typed text)."
+          "description": "Bounded list of student answer strings (option index or typed response)."
         },
         "correctCount": {
           "type": "number"
@@ -449,7 +471,7 @@
         },
         "examScore": {
           "type": "number",
-          "description": "Auto-graded CBT score scaled to 70."
+          "description": "Auto-graded or reviewed score scaled to assessment maxMarks (0-100)."
         },
         "durationUsedSeconds": {
           "type": "number"
@@ -714,7 +736,7 @@
     },
     "/classes/{classId}": {
       "schema": { "$ref": "#/entities/AcademicClass" },
-      "description": "School class configurations (JSS1-SS3)."
+      "description": "School class and mock track configurations (JSS1-SS3, UK Year 1-13, Scotland S3-S6 NAT5/Higher, US/Canada Grade 1-12, and Mock Exam tracks)."
     },
     "/rosters/{rosterId}": {
       "schema": { "$ref": "#/entities/RosterStudent" },

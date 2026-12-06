@@ -27,7 +27,7 @@ import {
   UserProfile,
   UserRole,
 } from '../types';
-import { DEFAULT_CLASSES, seedDefaultClasses } from '../utils/schoolData';
+import { getMergedClassCatalog, groupClassesByCurriculum, seedDefaultClasses } from '../utils/schoolData';
 
 interface LoginPortalProps {
   availableClasses: AcademicClass[];
@@ -48,22 +48,22 @@ const PORTAL_DETAILS: Record<
 > = {
   student: {
     title: 'Student Examination Portal',
-    subtitle: 'Enter your full name to access scheduled CBT exams, auto-graded 70-mark results, and printable term slips.',
+    subtitle: 'Enter your full name to access weekly assignments, monthly assessments, CBT exams, and your interactive whiteboard.',
     icon: GraduationCap,
     highlights: [
-      'Log in immediately using your name only — no exam or registration number required',
-      'Timed OBJ and Fill-in-the-Gap CBT runner with auto-submission at 00:00',
-      'Combined 70 Exam + 30 Test printable result slips and grade trends',
+      'Name-only access supporting Nigeria (JSS1–SS3), UK (Year 1–13), Scotland SQA (S3–S6 NAT5), and US/Canada (Grade 1–12)',
+      'Built-in interactive whiteboard with pencil colors, sizes, highlighter, shapes, and math grids',
+      'GCSE Mock Tests, NAT5 Mock Tests, IGCSE/WAEC/SAT mocks, weekly assignments, and termly 70/30 CBT exams',
     ],
   },
   teacher: {
     title: 'Teacher Examination Workbench',
-    subtitle: 'Log in immediately with your name to upload questions, monitor live exams, and record 30% test scores.',
+    subtitle: 'Log in immediately with your name to convert question photos, set marking schemes, monitor live sessions, and grade.',
     icon: BookOpenCheck,
     highlights: [
-      'Direct name-only teacher access — no admin approval or linked account required',
-      'Upload TXT, CSV, JSON, PDF, or paper images to auto-convert into CBT exams',
-      'Live exam monitoring, manual closure controls, and 70/30 broadsheets with AI grading',
+      'Create GCSE Mock Tests, NAT5 Mock Tests, IGCSE/A-Level/WAEC/SAT mocks, weekly assignments, monthly tests, and termly exams',
+      'Snap or upload question paper pictures to auto-extract OBJ, Fill-in-the-Gap, and Written questions',
+      'Balanced marking-scheme correlation grading, custom score overrides, and manual review',
     ],
   },
   admin: {
@@ -72,8 +72,8 @@ const PORTAL_DETAILS: Record<
     icon: ShieldCheck,
     highlights: [
       'Create your own administrator username and password for secure school management',
-      'Configure school classes (JSS1–SS3) and subject allocations',
-      'Inspect, audit, and print school-wide 70/30 academic broadsheets',
+      'Manage JSS1–SS3, UK Year 1–13, Scotland NAT5/Higher, US & Canada Grade 1–12, and Mock Exam tracks',
+      'Inspect, edit, and print school-wide 70/30 academic broadsheets',
     ],
   },
 };
@@ -120,10 +120,8 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
     };
   }, []);
 
-  const classOptions =
-    availableClasses.length > 0
-      ? availableClasses.map((c) => ({ code: c.code, name: c.name }))
-      : DEFAULT_CLASSES.map((c) => ({ code: c.code, name: c.name }));
+  const classOptions = getMergedClassCatalog(availableClasses);
+  const classGroups = groupClassesByCurriculum(classOptions);
 
   const activeDetails = PORTAL_DETAILS[selectedPortal];
   const PortalIcon = activeDetails.icon;
@@ -582,10 +580,14 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
                       onChange={(e) => setClassId(e.target.value)}
                       className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
                     >
-                      {classOptions.map((c) => (
-                        <option key={c.code} value={c.code}>
-                          {c.code} — {c.name}
-                        </option>
+                      {classGroups.map((group) => (
+                        <optgroup key={group.id} label={group.label}>
+                          {group.classes.map((c) => (
+                            <option key={c.code} value={c.code}>
+                              {c.code} — {c.name}
+                            </option>
+                          ))}
+                        </optgroup>
                       ))}
                     </select>
                   </div>

@@ -3,6 +3,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   onSnapshot,
   query,
@@ -17,12 +18,14 @@ import {
   AlertCircle,
   BookOpen,
   BookOpenCheck,
+  Camera,
   CheckCircle2,
   ClipboardCheck,
   Download,
   FileSpreadsheet,
   FileText,
   FileUp,
+  Image as ImageIcon,
   Lock,
   LogOut,
   Plus,
@@ -39,6 +42,8 @@ import {
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   AcademicClass,
+  ASSESSMENT_TYPE_OPTIONS,
+  AssessmentType,
   buildBroadsheetId,
   buildRosterId,
   BroadsheetEntry,
@@ -47,15 +52,23 @@ import {
   Exam,
   ExamAttempt,
   ExamSession,
+  getAssessmentTypeLabel,
+  getDefaultDurationForAssessment,
+  getDefaultMarksForAssessment,
+  getExamMaxMarks,
+  isExternalOtherExamType,
+  QuestionType,
   RosterStudent,
   roundScore,
   sanitizeId,
   UserProfile,
 } from '../types';
 import {
-  DEFAULT_CLASSES,
   downloadBroadsheetCsv,
+  ensureClassDocumentExists,
   formatTimestamp,
+  getMergedClassCatalog,
+  groupClassesByCurriculum,
   SAMPLE_QUESTION_SHEET,
 } from '../utils/schoolData';
 import { ExamDashboard } from './ExamDashboard';
@@ -83,6 +96,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<TeacherTab>('exams');
   const [selectedMonitorExamId, setSelectedMonitorExamId] = useState<string | null>(null);
+  const [gradingPreset, setGradingPreset] = useState<{
+    mode: 'test_script' | 'cbt_review';
+    examId?: string | null;
+    attemptId?: string | null;
+    nonce: number;
+  }>({ mode: 'test_script', nonce: 0 });
   const [exams, setExams] = useState<Exam[]>([]);
   const [attempts, setAttempts] = useState<ExamAttempt[]>([]);
   const [examSessions, setExamSessions] = useState<ExamSession[]>([]);
@@ -91,21 +110,28 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [loading, setLoading] = useState(true);
 
   const classList = useMemo(
-    () =>
-      availableClasses.length > 0
-        ? availableClasses
-        : DEFAULT_CLASSES.map((c) => ({ ...c, isActive: true, createdBy: 'system' })),
+    () => getMergedClassCatalog(availableClasses),
     [availableClasses]
   );
 
+  const groupedClasses = useMemo(
+    () => groupClassesByCurriculum(classList),
+    [classList]
+  );
+
+  const [examTypeFilter, setExamTypeFilter] = useState<'all' | AssessmentType | 'other_mocks'>('all');
+
   // --- Converter / Exam Builder State ---
   const [examTitle, setExamTitle] = useState('');
-  const [examClassId, setExamClassId] = useState(classList[4]?.code || 'SS2');
+  const [examClassId, setExamClassId] = useState(classList[4]?.code || classList[0]?.code || 'SS2');
   const [examSubject, setExamSubject] = useState('Mathematics');
   const [examTerm, setExamTerm] = useState('First Term 2026');
+  const [assessmentType, setAssessmentType] = useState<AssessmentType>('termly_exam');
+  const [examTotalMarks, setExamTotalMarks] = useState<number>(70);
+  const [examDueDate, setExamDueDate] = useState<string>('');
   const [durationMinutes, setDurationMinutes] = useState(40);
   const [instructions, setInstructions] = useState(
-    'Answer all questions carefully. The CBT examination carries 70 marks and will be recorded automatically upon submission.'
+    'Answer all questions carefully. Scores are automatically recorded upon submission.'
   );
   const [passageTitle, setPassageTitle] = useState('');
   const [comprehensionPassage, setComprehensionPassage] = useState('');
@@ -117,8 +143,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     name: string;
     mimeType: string;
     base64?: string;
+    previewUrl?: string;
   } | null>(null);
-  const [questionMode, setQuestionMode] = useState<'mixed' | 'obj' | 'fill_in_gap'>('mixed');
+  const [questionMode, setQuestionMode] = useState<'mixed' | QuestionType>('mixed');
   const [converting, setConverting] = useState(false);
   const [convertError, setConvertError] = useState<string | null>(null);
   const [convertNotice, setConvertNotice] = useState<string | null>(null);
@@ -135,8 +162,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [modalMetaError, setModalMetaError] = useState<string | null>(null);
 
   // --- Broadsheet & Test Score State ---
-  const [bsClassId, setBsClassId] = useState(classList[4]?.code || 'SS2');
+  const [bsClassId, setBsClassId] = useState(classList[4]?.code || classList[0]?.code || 'SS2');
   const [bsSubject, setBsSubject] = useState('Mathematics');
+  const [examScoreEdits, setExamScoreEdits] = useState<Record<string, string>>({});
   const [testScoreEdits, setTestScoreEdits] = useState<Record<string, string>>({});
   const [testRemarkEdits, setTestRemarkEdits] = useState<Record<string, string>>({});
   const [savingBroadsheet, setSavingBroadsheet] = useState(false);
@@ -236,8 +264,63 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     return found?.subjects || ['Mathematics', 'English Language', 'Physics', 'Chemistry', 'Biology'];
   }, [classList, examClassId]);
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const compressImageToBase64 = (
+    file: File
+  ): Promise<{ base64: string; mimeType: string; previewUrl: string }> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Could not read the selected image file.'));
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        const img = new Image();
+        img.onload = () => {
+          const maxEdge = 2048;
+          let width = img.naturalWidth || img.width;
+          let height = img.naturalHeight || img.height;
+          if (width > maxEdge || height > maxEdge) {
+            if (width >= height) {
+              height = Math.round((height * maxEdge) / width);
+              width = maxEdge;
+            } else {
+              width = Math.round((width * maxEdge) / height);
+              height = maxEdge;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, width);
+          canvas.height = Math.max(1, height);
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            const rawB64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+            resolve({ base64: rawB64, mimeType: file.type || 'image/jpeg', previewUrl: dataUrl });
+            return;
+          }
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const jpegUrl = canvas.toDataURL('image/jpeg', 0.86);
+          resolve({
+            base64: jpegUrl.split(',')[1] || '',
+            mimeType: 'image/jpeg',
+            previewUrl: jpegUrl,
+          });
+        };
+        img.onerror = () => {
+          const rawB64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+          resolve({
+            base64: rawB64,
+            mimeType: file.type || 'image/jpeg',
+            previewUrl: dataUrl,
+          });
+        };
+        img.src = dataUrl;
+      };
+      reader.readAsDataURL(file);
+    });
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setConvertError(null);
     setConvertNotice(null);
@@ -251,13 +334,35 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       };
       reader.readAsText(file);
     } else if (
-      file.type === 'application/pdf' ||
-      file.type === 'image/png' ||
-      file.type === 'image/jpeg' ||
-      file.type === 'image/webp'
+      file.type.startsWith('image/') ||
+      ext.endsWith('.png') ||
+      ext.endsWith('.jpg') ||
+      ext.endsWith('.jpeg') ||
+      ext.endsWith('.webp') ||
+      ext.endsWith('.heic') ||
+      ext.endsWith('.heif')
     ) {
-      if (file.size > 8 * 1024 * 1024) {
-        setConvertError('Uploaded PDF/image must be under 8 MB.');
+      if (file.size > 20 * 1024 * 1024) {
+        setConvertError('Uploaded image must be under 20 MB.');
+        return;
+      }
+      try {
+        const { base64, mimeType, previewUrl } = await compressImageToBase64(file);
+        setUploadedFile({
+          name: file.name,
+          mimeType,
+          base64,
+          previewUrl,
+        });
+        setConvertNotice(
+          `Picture "${file.name}" attached. Click "Convert Picture to Questions" below to extract OBJ, Fill-in-the-Gap, or Written questions.`
+        );
+      } catch (err) {
+        setConvertError(err instanceof Error ? err.message : 'Could not process image file.');
+      }
+    } else if (file.type === 'application/pdf') {
+      if (file.size > 15 * 1024 * 1024) {
+        setConvertError('Uploaded PDF must be under 15 MB.');
         return;
       }
       const reader = new FileReader();
@@ -268,7 +373,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       };
       reader.readAsDataURL(file);
     } else {
-      setConvertError('Please upload a TXT, CSV, JSON, MD, PDF, PNG, or JPEG file.');
+      setConvertError('Please upload a TXT, CSV, JSON, MD, PDF, or photo/image file.');
     }
   };
 
@@ -462,11 +567,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   const handleSaveOrPublishExam = async (status: 'draft' | 'published') => {
     if (!examTitle.trim()) {
-      setConvertError('Enter an Examination Title before saving.');
+      setConvertError('Enter an Assessment / Examination Title before saving.');
       return;
     }
     if (draftQuestions.length === 0) {
-      setConvertError('Convert or add at least 1 question before saving the CBT exam.');
+      setConvertError('Convert or add at least 1 question before saving the CBT paper.');
       return;
     }
     for (let i = 0; i < draftQuestions.length; i++) {
@@ -475,7 +580,16 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         setConvertError(`Question ${i + 1} must have a question prompt.`);
         return;
       }
-      if (q.questionType === 'fill_in_gap') {
+      if (q.questionType === 'written') {
+        const hasScheme = Boolean((q.markingScheme || '').trim());
+        const hasKeywords = (q.acceptedAnswers || []).some((a) => a.trim().length > 0);
+        if (!hasScheme && !hasKeywords) {
+          setConvertError(
+            `Written Question ${i + 1} needs a Marking Scheme or expected key points so student answers can be graded fairly.`
+          );
+          return;
+        }
+      } else if (q.questionType === 'fill_in_gap') {
         const cleanAccepted = (q.acceptedAnswers || []).map((a) => a.trim()).filter(Boolean);
         if (cleanAccepted.length === 0) {
           setConvertError(`Fill-in-the-Gap Question ${i + 1} must have at least one accepted answer.`);
@@ -493,11 +607,17 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     setConvertError(null);
 
     try {
+      await ensureClassDocumentExists(examClassId, profile.uid);
+
       const examId = sanitizeId(`exam_${examClassId}_${examSubject}_${Date.now()}`);
       const examRef = doc(db, 'exams', examId);
 
       const cleanPassage = comprehensionPassage.trim().slice(0, 30000);
       const cleanPassageTitle = passageTitle.trim().slice(0, 160);
+      const safeMaxMarks = Math.max(
+        10,
+        Math.min(100, Math.round(Number(examTotalMarks) || getDefaultMarksForAssessment(assessmentType)))
+      );
 
       const batch = writeBatch(db);
       batch.set(examRef, {
@@ -505,12 +625,14 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         subject: examSubject.trim().slice(0, 80),
         classId: examClassId,
         term: examTerm.trim().slice(0, 60) || 'First Term 2026',
+        assessmentType,
+        dueDate: examDueDate.trim().slice(0, 40),
         instructions: instructions.trim().slice(0, 1000),
         passageTitle: cleanPassageTitle,
         comprehensionPassage: cleanPassage,
         autoGrade: autoGradeEnabled,
         durationMinutes: Math.max(5, Math.min(240, Number(durationMinutes) || 40)),
-        totalMarks: 70,
+        totalMarks: safeMaxMarks,
         questionCount: draftQuestions.length,
         status,
         teacherId: profile.uid,
@@ -522,7 +644,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       draftQuestions.forEach((q, idx) => {
         const qId = sanitizeId(`q_${idx + 1}`);
         const qRef = doc(db, 'exams', examId, 'questions', qId);
-        const isGap = q.questionType === 'fill_in_gap';
+        const isObj = q.questionType === 'obj';
         const cleanAccepted = (q.acceptedAnswers || [])
           .map((a) => a.trim().slice(0, 300))
           .filter(Boolean)
@@ -535,9 +657,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           orderIndex: idx,
           questionType: q.questionType,
           prompt: q.prompt.trim().slice(0, 2000),
-          options: isGap ? [] : q.options.slice(0, 4).map((o) => o.trim().slice(0, 500)),
-          correctIndex: isGap ? -1 : q.correctIndex,
-          acceptedAnswers: isGap ? cleanAccepted : [],
+          options: isObj ? q.options.slice(0, 4).map((o) => o.trim().slice(0, 500)) : [],
+          correctIndex: isObj ? q.correctIndex : -1,
+          acceptedAnswers: isObj ? [] : cleanAccepted,
+          markingScheme: (q.markingScheme || '').trim().slice(0, 2000),
           explanation: (q.explanation || '').trim().slice(0, 1000),
           createdAt: serverTimestamp(),
         });
@@ -546,6 +669,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       await batch.commit();
 
       setExamTitle('');
+      setExamDueDate('');
       setPassageTitle('');
       setComprehensionPassage('');
       setPassageFileName(null);
@@ -622,14 +746,17 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     }
   };
 
-  // --- Broadsheet Merged Rows (Roster + Recorded Broadsheets + Linked CBT Attempts) ---
+  // --- Broadsheet Merged Rows (Roster + Recorded Broadsheets + Linked Termly CBT Attempts) ---
   const mergedBroadsheetRows = useMemo<LinkedAcademicRecordRow[]>(() => {
     const classRosters = rosters.filter((r) => r.classId === bsClassId);
     const subjectEntries = broadsheets.filter(
       (b) => b.classId === bsClassId && b.subject === bsSubject
     );
     const subjectAttempts = attempts.filter(
-      (a) => a.classId === bsClassId && a.subject === bsSubject
+      (a) =>
+        a.classId === bsClassId &&
+        a.subject === bsSubject &&
+        (!a.assessmentType || a.assessmentType === 'termly_exam')
     );
 
     const byStudentKey = new Map<string, LinkedAcademicRecordRow>();
@@ -758,19 +885,25 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       }
     }
 
-    // Apply live unsaved testScore & remark edits for preview
+    // Apply live unsaved examScore, testScore & remark edits for preview
     for (const [key, row] of byStudentKey.entries()) {
-      const pendingScore = testScoreEdits[key];
+      const pendingExam = examScoreEdits[key];
+      const pendingTest = testScoreEdits[key];
       const pendingRemark = testRemarkEdits[key];
-      if (pendingScore !== undefined || pendingRemark !== undefined) {
+      if (pendingExam !== undefined || pendingTest !== undefined || pendingRemark !== undefined) {
+        const nextExam =
+          pendingExam !== undefined && pendingExam !== ''
+            ? Math.max(0, Math.min(70, roundScore(Number(pendingExam) || 0)))
+            : row.examScore;
         const nextTest =
-          pendingScore !== undefined && pendingScore !== ''
-            ? Math.max(0, Math.min(30, roundScore(Number(pendingScore) || 0)))
+          pendingTest !== undefined && pendingTest !== ''
+            ? Math.max(0, Math.min(30, roundScore(Number(pendingTest) || 0)))
             : row.testScore;
         byStudentKey.set(key, {
           ...row,
+          examScore: nextExam,
           testScore: nextTest,
-          totalScore: roundScore(row.examScore + nextTest),
+          totalScore: roundScore(nextExam + nextTest),
           testRemarks: pendingRemark !== undefined ? pendingRemark : row.testRemarks,
         });
       }
@@ -779,10 +912,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     return Array.from(byStudentKey.values()).sort(
       (a, b) => b.totalScore - a.totalScore || a.studentName.localeCompare(b.studentName)
     );
-  }, [rosters, broadsheets, attempts, bsClassId, bsSubject, testScoreEdits, testRemarkEdits, profile.uid]);
+  }, [rosters, broadsheets, attempts, bsClassId, bsSubject, examScoreEdits, testScoreEdits, testRemarkEdits, profile.uid]);
 
   const handleSaveTestScores = async () => {
-    const editedKeys = Object.keys(testScoreEdits);
+    const editedKeys = Array.from(
+      new Set([...Object.keys(examScoreEdits), ...Object.keys(testScoreEdits)])
+    );
     if (editedKeys.length === 0) return;
 
     setSavingBroadsheet(true);
@@ -793,15 +928,27 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       let count = 0;
 
       for (const row of mergedBroadsheetRows) {
-        if (testScoreEdits[row.studentKey] === undefined) continue;
-        const parsed = Number(testScoreEdits[row.studentKey]);
-        if (Number.isNaN(parsed) || parsed < 0 || parsed > 30) {
+        const hasExamEdit = examScoreEdits[row.studentKey] !== undefined;
+        const hasTestEdit = testScoreEdits[row.studentKey] !== undefined;
+        if (!hasExamEdit && !hasTestEdit) continue;
+
+        const rawExam = hasExamEdit ? Number(examScoreEdits[row.studentKey]) : row.examScore;
+        if (Number.isNaN(rawExam) || rawExam < 0 || rawExam > 70) {
+          setBsStatusMsg('Exam scores must be valid numbers between 0 and 70.');
+          setSavingBroadsheet(false);
+          return;
+        }
+
+        const rawTest = hasTestEdit ? Number(testScoreEdits[row.studentKey]) : row.testScore;
+        if (Number.isNaN(rawTest) || rawTest < 0 || rawTest > 30) {
           setBsStatusMsg('Test scores must be valid numbers between 0 and 30.');
           setSavingBroadsheet(false);
           return;
         }
-        const testVal = roundScore(parsed);
-        const totalVal = roundScore(row.examScore + testVal);
+
+        const examVal = roundScore(rawExam);
+        const testVal = roundScore(rawTest);
+        const totalVal = roundScore(examVal + testVal);
         const remarkVal = (
           testRemarkEdits[row.studentKey] !== undefined
             ? testRemarkEdits[row.studentKey]
@@ -813,9 +960,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
         if (row.existsInDb) {
           batch.update(ref, {
+            examScore: examVal,
             testScore: testVal,
             totalScore: totalVal,
             grade: computeGrade(totalVal),
+            examRecordedAuto: hasExamEdit ? Boolean(row.lastAttemptId) : row.examRecordedAuto,
             testRemarks: remarkVal,
             testGradedByAi: row.testGradedByAi,
             updatedBy: profile.uid,
@@ -833,11 +982,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             teacherId: profile.uid,
             examId: row.examId || '',
             lastAttemptId: row.lastAttemptId || '',
-            examScore: row.examScore,
+            examScore: examVal,
             testScore: testVal,
             totalScore: totalVal,
             grade: computeGrade(totalVal),
-            examRecordedAuto: row.examRecordedAuto,
+            examRecordedAuto: Boolean(row.lastAttemptId),
             testRemarks: remarkVal,
             testGradedByAi: row.testGradedByAi,
             updatedBy: profile.uid,
@@ -845,14 +994,28 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             updatedAt: serverTimestamp(),
           });
         }
+
+        if (hasExamEdit && row.lastAttemptId) {
+          const attSnap = await getDoc(doc(db, 'attempts', row.lastAttemptId));
+          if (
+            attSnap.exists() &&
+            (profile.role === 'admin' || attSnap.data().teacherId === profile.uid)
+          ) {
+            batch.update(doc(db, 'attempts', row.lastAttemptId), {
+              examScore: examVal,
+              updatedBy: profile.uid,
+            });
+          }
+        }
         count++;
       }
 
       if (count > 0) {
         await batch.commit();
+        setExamScoreEdits({});
         setTestScoreEdits({});
         setTestRemarkEdits({});
-        setBsStatusMsg(`Saved ${count} test score(s) to the ${bsClassId} ${bsSubject} broadsheet.`);
+        setBsStatusMsg(`Saved ${count} score record(s) to the ${bsClassId} ${bsSubject} broadsheet.`);
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'broadsheets');
@@ -969,7 +1132,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               }`}
             >
               <ClipboardCheck className="w-4 h-4 shrink-0" />
-              <span>Test Scores & AI</span>
+              <span>Grading &amp; Test Scores</span>
             </button>
 
             <button
@@ -1061,19 +1224,66 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         <main className="flex-1 p-6 sm:p-8 max-w-6xl w-full mx-auto">
           {activeTab === 'exams' && (
             <div className="space-y-6">
-              <div>
-                <h1 className="font-display text-2xl font-bold text-slate-900">
-                  Teacher CBT Examinations
-                </h1>
-                <p className="text-sm text-slate-600 mt-1">
-                  Manage your converted CBT papers. All submitted exams automatically score out of 70 marks and sync to class broadsheets.
-                </p>
+              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+                <div>
+                  <h1 className="font-display text-2xl font-bold text-slate-900">
+                    Assessments &amp; CBT Examinations
+                  </h1>
+                  <p className="text-sm text-slate-600 mt-1">
+                    Manage Termly Exams, Monthly Assessments, Weekly Assignments, GCSE Mock Tests, NAT5 Mock Tests, and other exams across international and local classes.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-lg self-start sm:self-auto">
+                  {(
+                    [
+                      { key: 'all', label: `All (${exams.length})` },
+                      {
+                        key: 'termly_exam',
+                        label: `Termly (${exams.filter((e) => !e.assessmentType || e.assessmentType === 'termly_exam').length})`,
+                      },
+                      {
+                        key: 'monthly_assessment',
+                        label: `Monthly (${exams.filter((e) => e.assessmentType === 'monthly_assessment').length})`,
+                      },
+                      {
+                        key: 'weekly_assignment',
+                        label: `Weekly (${exams.filter((e) => e.assessmentType === 'weekly_assignment').length})`,
+                      },
+                      {
+                        key: 'gcse_mock',
+                        label: `GCSE Mock (${exams.filter((e) => e.assessmentType === 'gcse_mock').length})`,
+                      },
+                      {
+                        key: 'nat5_mock',
+                        label: `NAT5 Mock (${exams.filter((e) => e.assessmentType === 'nat5_mock').length})`,
+                      },
+                      {
+                        key: 'other_mocks',
+                        label: `Other Exams (${exams.filter((e) => isExternalOtherExamType(e.assessmentType)).length})`,
+                      },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => setExamTypeFilter(item.key)}
+                      className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        examTypeFilter === item.key
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               {/* Metrics Strip */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div className="bg-white border border-slate-200 rounded-xl p-5">
-                  <p className="text-xs font-medium text-slate-500">Created CBT Exams</p>
+                  <p className="text-xs font-medium text-slate-500">Created Assessments</p>
                   <p className="font-mono text-2xl font-bold text-slate-900 mt-1 tabular-nums">
                     {exams.length}
                   </p>
@@ -1085,7 +1295,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                   </p>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-xl p-5">
-                  <p className="text-xs font-medium text-slate-500">Auto-Graded Submissions</p>
+                  <p className="text-xs font-medium text-slate-500">Graded Submissions</p>
                   <p className="font-mono text-2xl font-bold text-blue-700 mt-1 tabular-nums">
                     {attempts.length}
                   </p>
@@ -1094,23 +1304,23 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
               {loading ? (
                 <div className="bg-white border border-slate-200 rounded-xl p-8 text-sm text-slate-500">
-                  Loading examinations...
+                  Loading assessments...
                 </div>
               ) : exams.length === 0 ? (
                 <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-3">
                   <FileUp className="w-8 h-8 text-slate-400 mx-auto" />
                   <h2 className="font-display text-base font-semibold text-slate-900">
-                    No CBT Exams Created Yet
+                    No Assessments Created Yet
                   </h2>
                   <p className="text-sm text-slate-500 max-w-md mx-auto">
-                    Upload a question sheet (TXT, CSV, JSON, PDF, or photo) or paste questions to convert them into a live CBT exam automatically.
+                    Upload a picture, PDF, or text file—or create weekly assignments, monthly tests, and termly CBT exams with custom marking schemes.
                   </p>
                   <button
                     type="button"
                     onClick={() => setActiveTab('converter')}
                     className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
                   >
-                    Upload & Convert Questions
+                    Upload &amp; Convert Questions
                   </button>
                 </div>
               ) : (
@@ -1119,7 +1329,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                     <table className="w-full text-sm text-left">
                       <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
                         <tr>
-                          <th className="py-3.5 px-5">Examination Title</th>
+                          <th className="py-3.5 px-5">Assessment Title</th>
                           <th className="py-3.5 px-4">Class</th>
                           <th className="py-3.5 px-4 text-right">Questions</th>
                           <th className="py-3.5 px-4 text-right">Duration</th>
@@ -1128,12 +1338,21 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200 tabular-nums">
-                        {exams.map((exam) => (
+                        {exams
+                          .filter((exam) =>
+                            examTypeFilter === 'all'
+                              ? true
+                              : examTypeFilter === 'other_mocks'
+                                ? isExternalOtherExamType(exam.assessmentType)
+                                : (exam.assessmentType || 'termly_exam') === examTypeFilter
+                          )
+                          .map((exam) => (
                           <tr key={exam.id} className="hover:bg-slate-50/70">
                             <td className="py-4 px-5">
                               <p className="font-semibold text-slate-900">{exam.title}</p>
                               <p className="text-xs text-slate-500 mt-0.5">
-                                {exam.subject} · {exam.term} · Created {formatTimestamp(exam.createdAt)}
+                                {getAssessmentTypeLabel(exam.assessmentType)} · {getExamMaxMarks(exam)} Marks · {exam.subject} · {exam.term}
+                                {exam.dueDate ? ` · Due ${exam.dueDate}` : ''} · Created {formatTimestamp(exam.createdAt)}
                               </p>
                               <div className="flex flex-wrap items-center gap-3 mt-1 text-xs">
                                 {exam.comprehensionPassage?.trim() ? (
@@ -1146,7 +1365,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                                 )}
                                 <span className="text-slate-300" aria-hidden="true">·</span>
                                 <span className={exam.autoGrade !== false ? 'text-emerald-700 font-medium' : 'text-slate-500'}>
-                                  {exam.autoGrade !== false ? 'Auto-Grading ON' : 'Exact Key Only'}
+                                  {exam.autoGrade !== false ? 'Marking-Scheme AI Grading ON' : 'Exact Key Only'}
                                 </span>
                               </div>
                             </td>
@@ -1218,6 +1437,30 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                                   onClick={() => {
                                     setBsClassId(exam.classId);
                                     setBsSubject(exam.subject);
+                                    const firstAtt = attempts.find((a) => a.examId === exam.id);
+                                    setGradingPreset((prev) => ({
+                                      mode: 'cbt_review',
+                                      examId: exam.id,
+                                      attemptId: firstAtt?.id || null,
+                                      nonce: prev.nonce + 1,
+                                    }));
+                                    setActiveTab('test_scores');
+                                  }}
+                                  className="px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 rounded-lg whitespace-nowrap shrink-0"
+                                >
+                                  Grade CBT
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setBsClassId(exam.classId);
+                                    setBsSubject(exam.subject);
+                                    setGradingPreset((prev) => ({
+                                      mode: 'test_script',
+                                      examId: null,
+                                      attemptId: null,
+                                      nonce: prev.nonce + 1,
+                                    }));
                                     setActiveTab('test_scores');
                                   }}
                                   className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg whitespace-nowrap shrink-0"
@@ -1269,6 +1512,17 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 setBsSubject(subject);
                 setActiveTab('broadsheets');
               }}
+              onGradeAttempt={(attempt) => {
+                setBsClassId(attempt.classId);
+                setBsSubject(attempt.subject);
+                setGradingPreset((prev) => ({
+                  mode: 'cbt_review',
+                  examId: attempt.examId,
+                  attemptId: attempt.id,
+                  nonce: prev.nonce + 1,
+                }));
+                setActiveTab('test_scores');
+              }}
             />
           )}
 
@@ -1281,10 +1535,17 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               onChangeClassId={setBsClassId}
               onChangeSubject={setBsSubject}
               getApiToken={getApiToken}
+              exams={exams}
               attempts={attempts}
+              rosters={rosters}
+              allBroadsheets={broadsheets}
               mergedRows={mergedBroadsheetRows}
+              examScoreEdits={examScoreEdits}
               testScoreEdits={testScoreEdits}
               testRemarkEdits={testRemarkEdits}
+              onEditExamScore={(studentKey, val) =>
+                setExamScoreEdits((prev) => ({ ...prev, [studentKey]: val }))
+              }
               onEditTestScore={(studentKey, val) =>
                 setTestScoreEdits((prev) => ({ ...prev, [studentKey]: val }))
               }
@@ -1293,9 +1554,15 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               }
               onClearEdits={(keys) => {
                 if (!keys) {
+                  setExamScoreEdits({});
                   setTestScoreEdits({});
                   setTestRemarkEdits({});
                 } else {
+                  setExamScoreEdits((prev) => {
+                    const next = { ...prev };
+                    keys.forEach((k) => delete next[k]);
+                    return next;
+                  });
                   setTestScoreEdits((prev) => {
                     const next = { ...prev };
                     keys.forEach((k) => delete next[k]);
@@ -1310,6 +1577,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               }}
               onAddStudentToRoster={enrollStudentToRoster}
               addingRoster={addingRoster}
+              initialMode={gradingPreset.mode}
+              initialExamId={gradingPreset.examId}
+              initialAttemptId={gradingPreset.attemptId}
+              presetNonce={gradingPreset.nonce}
             />
           )}
 
@@ -1317,10 +1588,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             <div className="space-y-6">
               <div>
                 <h1 className="font-display text-2xl font-bold text-slate-900">
-                  Upload Questions & Auto-Convert to CBT Exam
+                  Create Assessment &amp; Picture-to-Question Converter
                 </h1>
                 <p className="text-sm text-slate-600 mt-1">
-                  Upload a question paper (TXT, CSV, JSON, PDF, or photo) or paste raw text. Questions are automatically converted into a 70-mark CBT examination.
+                  Build Weekly Assignments, Monthly Assessments, or Termly Exams for Nigeria (JSS1–SS3), UK (Year 1–12), and US/Canada (Grade 1–12). Snap/upload pictures, PDFs, or text to convert automatically.
                 </p>
               </div>
 
@@ -1340,25 +1611,73 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
               {/* Exam Details Form */}
               <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-                <h2 className="font-display text-base font-semibold text-slate-900">
-                  01. Examination Settings (70 Marks CBT Weight)
-                </h2>
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <h2 className="font-display text-base font-semibold text-slate-900">
+                      01. Assessment Settings ({getAssessmentTypeLabel(assessmentType)} · {examTotalMarks} Marks)
+                    </h2>
+                    <span className="text-xs text-slate-500">
+                      Choose school assessment, GCSE Mock, NAT5 Mock, or external exam format
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 p-1.5 bg-slate-100 rounded-lg">
+                    {ASSESSMENT_TYPE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setAssessmentType(opt.id);
+                          setExamTotalMarks(getDefaultMarksForAssessment(opt.id));
+                          setDurationMinutes(getDefaultDurationForAssessment(opt.id));
+                        }}
+                        className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                          assessmentType === opt.id
+                            ? 'bg-white text-blue-700 shadow-sm'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {opt.label} ({opt.defaultMarks})
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                   <div className="sm:col-span-2">
                     <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                      Exam Title
+                      Assessment Title
                     </label>
                     <input
                       type="text"
                       value={examTitle}
                       onChange={(e) => setExamTitle(e.target.value)}
-                      placeholder="e.g., First Term Mathematics CBT"
+                      placeholder={
+                        assessmentType === 'weekly_assignment'
+                          ? 'e.g., Week 4 Fractions & Algebra Homework'
+                          : assessmentType === 'monthly_assessment'
+                            ? 'e.g., October Monthly Science Checkpoint'
+                            : assessmentType === 'gcse_mock'
+                              ? 'e.g., GCSE Higher Tier Mathematics Mock Paper 1'
+                              : assessmentType === 'nat5_mock'
+                                ? 'e.g., SQA NAT5 Mathematics / Computing Mock Test'
+                                : assessmentType === 'igcse_mock'
+                                  ? 'e.g., Cambridge IGCSE Biology Paper 2 Mock'
+                                  : assessmentType === 'alevel_higher_mock'
+                                    ? 'e.g., A-Level / Scottish Higher Chemistry Mock'
+                                    : assessmentType === 'waec_neco_mock'
+                                      ? 'e.g., WAEC / NECO Physics Objective & Essay Mock'
+                                      : assessmentType === 'sat_ap_mock'
+                                        ? 'e.g., Digital SAT Math Practice / AP Calculus Mock'
+                                        : assessmentType === 'other_exam'
+                                          ? 'e.g., Common Entrance / Scholarship Mock Exam'
+                                          : 'e.g., First Term Mathematics CBT'
+                      }
                       className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                     />
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                      Class
+                      Class / Year / Grade
                     </label>
                     <select
                       value={examClassId}
@@ -1367,13 +1686,18 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                         setExamClassId(code);
                         const cls = classList.find((c) => c.code === code);
                         if (cls?.subjects[0]) setExamSubject(cls.subjects[0]);
+                        if (cls?.term) setExamTerm(cls.term);
                       }}
                       className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
                     >
-                      {classList.map((c) => (
-                        <option key={c.code} value={c.code}>
-                          {c.code} — {c.name}
-                        </option>
+                      {groupedClasses.map((grp) => (
+                        <optgroup key={grp.id} label={grp.label}>
+                          {grp.classes.map((c) => (
+                            <option key={c.code} value={c.code}>
+                              {c.code} — {c.name}
+                            </option>
+                          ))}
+                        </optgroup>
                       ))}
                     </select>
                   </div>
@@ -1395,13 +1719,26 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                      Academic Term
+                      Term / Semester / Week
                     </label>
                     <input
                       type="text"
                       value={examTerm}
                       onChange={(e) => setExamTerm(e.target.value)}
                       className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Max Marks (10–100)
+                    </label>
+                    <input
+                      type="number"
+                      min={10}
+                      max={100}
+                      value={examTotalMarks}
+                      onChange={(e) => setExamTotalMarks(Number(e.target.value) || 20)}
+                      className="w-full px-3.5 py-2.5 text-sm font-mono border border-slate-300 rounded-lg"
                     />
                   </div>
                   <div>
@@ -1417,7 +1754,18 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       className="w-full px-3.5 py-2.5 text-sm font-mono border border-slate-300 rounded-lg"
                     />
                   </div>
-                  <div className="sm:col-span-2">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Due Date (Optional)
+                    </label>
+                    <input
+                      type="date"
+                      value={examDueDate}
+                      onChange={(e) => setExamDueDate(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+                    />
+                  </div>
+                  <div className="sm:col-span-2 lg:col-span-4">
                     <label className="block text-xs font-medium text-slate-700 mb-1.5">
                       Candidate Instructions
                     </label>
@@ -1434,10 +1782,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 <div className="pt-4 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div>
                     <p className="text-sm font-semibold text-slate-900">
-                      Automatic CBT Grading (Auto-Grading)
+                      Balanced Marking-Scheme AI Auto-Grading
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Automatically grades Objective and Comprehension / Fill-in-the-Gap responses upon submission (including AI semantic evaluation for phrased answers) and records scores out of 70 to class broadsheets.
+                      Automatically evaluates Objective, Fill-in-the-Gap, and Written responses by measuring fair conceptual correlation with your marking scheme (neither overly harsh nor too lenient).
+                      {assessmentType === 'termly_exam'
+                        ? ' Termly Exam scores record (/70) directly into class broadsheets.'
+                        : ` ${getAssessmentTypeLabel(assessmentType)} scores are recorded cleanly without altering the 70-mark Termly Exam broadsheet column.`}
                     </p>
                   </div>
                   <label className="inline-flex items-center gap-3 cursor-pointer shrink-0 select-none">
@@ -1526,7 +1877,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       <span>
                         {comprehensionPassage.trim()
                           ? 'Students will see this passage in a side-by-side reading panel during the exam.'
-                          : 'Leave empty if this examination does not use a reading passage.'}
+                          : 'Leave empty if this assessment does not use a reading passage.'}
                       </span>
                       <span>{comprehensionPassage.length.toLocaleString()} / 30,000 chars</span>
                     </div>
@@ -1534,27 +1885,28 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 </div>
               </section>
 
-              {/* Source Upload & Text Paste */}
+              {/* Source Upload, Picture-to-Question & Text Paste */}
               <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div>
                     <h2 className="font-display text-base font-semibold text-slate-900">
-                      03. Upload Question Document or Paste Text
+                      03. Picture-to-Question, Document Upload, or Paste Text
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Supports Objective (OBJ) and Fill-in-the-Gap questions from TXT, CSV, JSON, PDF, PNG, or JPEG files.
+                      Snap or upload photos of textbooks, printed papers, worksheets, or handwritten questions—or upload PDF, TXT, CSV, or JSON files.
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <select
                       value={questionMode}
                       onChange={(e) =>
-                        setQuestionMode(e.target.value as 'mixed' | 'obj' | 'fill_in_gap')
+                        setQuestionMode(e.target.value as 'mixed' | QuestionType)
                       }
                       aria-label="Question format conversion mode"
                       className="px-3 py-2 text-xs font-medium border border-slate-300 rounded-lg bg-white text-slate-700"
                     >
-                      <option value="mixed">Auto-Detect (OBJ & Fill-in-the-Gap)</option>
+                      <option value="mixed">Auto-Detect (OBJ, Gap &amp; Written)</option>
+                      <option value="written">Written Response (Marking Scheme)</option>
                       <option value="fill_in_gap">Fill-in-the-Gap Only</option>
                       <option value="obj">Objective (OBJ) Only</option>
                     </select>
@@ -1563,7 +1915,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       onClick={() => {
                         setRawQuestionText(SAMPLE_QUESTION_SHEET);
                         setUploadedFile(null);
-                        if (!examTitle.trim()) setExamTitle(`${examClassId} ${examSubject} CBT Examination`);
+                        if (!examTitle.trim()) {
+                          setExamTitle(`${examClassId} ${examSubject} ${getAssessmentTypeLabel(assessmentType)}`);
+                        }
                       }}
                       className="px-3.5 py-2 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
                     >
@@ -1572,28 +1926,101 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-                  <div className="lg:col-span-4 border-2 border-dashed border-slate-300 rounded-xl p-6 flex flex-col items-center justify-center text-center bg-slate-50/70">
-                    <Upload className="w-7 h-7 text-blue-700 mb-2.5" />
-                    <p className="text-sm font-semibold text-slate-900">
-                      Upload Question File
-                    </p>
-                    <p className="text-xs text-slate-500 mt-1 mb-4">
-                      PDF, Image, TXT, CSV, or JSON
-                    </p>
-                    <label className="cursor-pointer px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap">
-                      Choose File
+                {/* Dedicated Picture-to-Question Strip */}
+                <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex items-start gap-3">
+                    <div className="w-10 h-10 rounded-lg bg-blue-700 text-white flex items-center justify-center shrink-0">
+                      <Camera className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900">
+                        Picture to Question Converter
+                      </h3>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Take a camera photo or select an image of a question sheet (diagrams, equations, printed text, or handwriting) and convert it straight into CBT questions.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <label className="cursor-pointer inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap shrink-0">
+                      <Camera className="w-3.5 h-3.5" />
+                      Snap Photo
                       <input
                         type="file"
-                        accept=".txt,.md,.csv,.json,.pdf,.png,.jpg,.jpeg,.webp"
-                        onChange={handleFileUpload}
+                        accept="image/*"
+                        capture="environment"
+                        onChange={(e) => void handleFileUpload(e)}
                         className="hidden"
                       />
                     </label>
-                    {uploadedFile && (
-                      <p className="mt-3 text-xs font-medium text-emerald-700 truncate max-w-full">
-                        Attached: {uploadedFile.name}
-                      </p>
+                    <label className="cursor-pointer inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0">
+                      <ImageIcon className="w-3.5 h-3.5 text-blue-700" />
+                      Upload Image
+                      <input
+                        type="file"
+                        accept="image/*,.heic,.heif"
+                        onChange={(e) => void handleFileUpload(e)}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                  <div className="lg:col-span-4 border-2 border-dashed border-slate-300 rounded-xl p-5 flex flex-col items-center justify-center text-center bg-slate-50/70">
+                    {uploadedFile?.previewUrl ? (
+                      <div className="w-full space-y-3">
+                        <img
+                          src={uploadedFile.previewUrl}
+                          alt="Uploaded question sheet preview"
+                          className="w-full max-h-44 object-contain rounded-lg border border-slate-200 bg-white"
+                        />
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-medium text-emerald-700 truncate">
+                            {uploadedFile.name}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setUploadedFile(null)}
+                            className="text-red-600 hover:underline whitespace-nowrap shrink-0"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <Upload className="w-7 h-7 text-blue-700 mb-2.5" />
+                        <p className="text-sm font-semibold text-slate-900">
+                          Upload Document or Photo
+                        </p>
+                        <p className="text-xs text-slate-500 mt-1 mb-4">
+                          PNG, JPEG, WebP, HEIC, PDF, TXT, CSV, JSON
+                        </p>
+                        <label className="cursor-pointer px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap">
+                          Choose File
+                          <input
+                            type="file"
+                            accept=".txt,.md,.csv,.json,.pdf,.png,.jpg,.jpeg,.webp,.heic,.heif,image/*"
+                            onChange={(e) => void handleFileUpload(e)}
+                            className="hidden"
+                          />
+                        </label>
+                        {uploadedFile && (
+                          <div className="mt-3 flex items-center gap-2 text-xs">
+                            <span className="font-medium text-emerald-700 truncate max-w-[180px]">
+                              Attached: {uploadedFile.name}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setUploadedFile(null)}
+                              className="text-red-600 hover:underline whitespace-nowrap shrink-0"
+                            >
+                              Clear
+                            </button>
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
 
@@ -1602,13 +2029,33 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       rows={9}
                       value={rawQuestionText}
                       onChange={(e) => setRawQuestionText(e.target.value)}
-                      placeholder="Paste OBJ questions (A–D) or Fill-in-the-Gap questions (e.g. 'The capital of France is ____. Answer: Paris')..."
+                      placeholder="Paste OBJ questions (A–D), Fill-in-the-Gap questions ('The capital of France is ____. Answer: Paris'), or Written Questions with a Marking Scheme..."
                       className="w-full px-4 py-3 text-sm font-mono border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600"
                     />
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
+                <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDraftQuestions((prev) => [
+                        ...prev,
+                        {
+                          questionType: 'written',
+                          prompt: '',
+                          options: [],
+                          correctIndex: -1,
+                          acceptedAnswers: [],
+                          markingScheme: '',
+                          explanation: '',
+                        },
+                      ])
+                    }
+                    className="px-3.5 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    + Add Written (Marking Scheme)
+                  </button>
                   <button
                     type="button"
                     onClick={() =>
@@ -1620,11 +2067,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                           options: [],
                           correctIndex: -1,
                           acceptedAnswers: [''],
+                          markingScheme: '',
                           explanation: '',
                         },
                       ])
                     }
-                    className="px-4 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                    className="px-3.5 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
                   >
                     + Add Fill-in-the-Gap
                   </button>
@@ -1639,11 +2087,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                           options: ['', '', '', ''],
                           correctIndex: 0,
                           acceptedAnswers: [],
+                          markingScheme: '',
                           explanation: '',
                         },
                       ])
                     }
-                    className="px-4 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                    className="px-3.5 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
                   >
                     + Add OBJ Question
                   </button>
@@ -1654,7 +2103,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                     className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
                   >
                     <Sparkles className="w-4 h-4" />
-                    {converting ? 'Converting to CBT...' : 'Auto-Convert to CBT Exam'}
+                    {converting
+                      ? 'Converting...'
+                      : uploadedFile?.mimeType.startsWith('image/')
+                        ? 'Convert Picture to Questions'
+                        : 'Auto-Convert to CBT'}
                   </button>
                 </div>
               </section>
@@ -1665,10 +2118,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-4">
                     <div>
                       <h2 className="font-display text-base font-semibold text-slate-900">
-                        04. Converted CBT Question Bank ({draftQuestions.length} Questions)
+                        04. Converted Question Bank ({draftQuestions.length} Questions)
                       </h2>
                       <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                        Each question is worth {(70 / draftQuestions.length).toFixed(2)} marks toward the 70-mark CBT Exam.
+                        Each question is worth {(examTotalMarks / draftQuestions.length).toFixed(2)} marks toward the {examTotalMarks}-mark {getAssessmentTypeLabel(assessmentType)}.
                       </p>
                     </div>
                     <div className="flex items-center gap-3">
@@ -1687,7 +2140,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                         className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0"
                       >
                         <Send className="w-3.5 h-3.5" />
-                        {savingExam ? 'Publishing...' : 'Publish CBT Exam'}
+                        {savingExam ? 'Publishing...' : `Publish ${getAssessmentTypeLabel(assessmentType)}`}
                       </button>
                     </div>
                   </div>
@@ -1706,9 +2159,22 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                             <select
                               value={q.questionType}
                               onChange={(e) => {
-                                const nextType = e.target.value as 'obj' | 'fill_in_gap';
+                                const nextType = e.target.value as QuestionType;
                                 const next = [...draftQuestions];
-                                if (nextType === 'fill_in_gap') {
+                                if (nextType === 'written') {
+                                  next[qIdx] = {
+                                    ...q,
+                                    questionType: 'written',
+                                    options: [],
+                                    correctIndex: -1,
+                                    acceptedAnswers: q.acceptedAnswers || [],
+                                    markingScheme:
+                                      q.markingScheme ||
+                                      (q.acceptedAnswers?.length
+                                        ? `Expected points: ${q.acceptedAnswers.join(', ')}`
+                                        : q.explanation || ''),
+                                  };
+                                } else if (nextType === 'fill_in_gap') {
                                   const existingAns =
                                     q.acceptedAnswers[0] || q.options[q.correctIndex] || '';
                                   next[qIdx] = {
@@ -1736,6 +2202,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                             >
                               <option value="obj">Objective (OBJ)</option>
                               <option value="fill_in_gap">Fill in the Gap</option>
+                              <option value="written">Written Response (Marking Scheme)</option>
                             </select>
                           </div>
                           <button
@@ -1758,32 +2225,90 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                             setDraftQuestions(next);
                           }}
                           placeholder={
-                            q.questionType === 'fill_in_gap'
-                              ? 'Question prompt with blank (e.g., The SI unit of force is ______.)'
-                              : 'Question prompt'
+                            q.questionType === 'written'
+                              ? 'Written question prompt (e.g., Explain how photosynthesis converts light energy into chemical energy.)'
+                              : q.questionType === 'fill_in_gap'
+                                ? 'Question prompt with blank (e.g., The SI unit of force is ______.)'
+                                : 'Question prompt'
                           }
                           className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                         />
 
-                        {q.questionType === 'fill_in_gap' ? (
-                          <div>
-                            <label className="block text-xs font-medium text-slate-700 mb-1">
-                              Accepted Answer(s) — separate multiple accepted variants with commas (case-insensitive)
-                            </label>
-                            <input
-                              type="text"
-                              value={(q.acceptedAnswers || []).join(', ')}
-                              onChange={(e) => {
-                                const next = [...draftQuestions];
-                                next[qIdx] = {
-                                  ...q,
-                                  acceptedAnswers: e.target.value.split(',').map((s) => s.trimStart()),
-                                };
-                                setDraftQuestions(next);
-                              }}
-                              placeholder="e.g., Newton, N"
-                              className="w-full px-3.5 py-2 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-                            />
+                        {q.questionType === 'written' ? (
+                          <div className="space-y-3">
+                            <div>
+                              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                Marking Scheme &amp; Correlation Guide (Required)
+                              </label>
+                              <textarea
+                                rows={3}
+                                value={q.markingScheme || ''}
+                                onChange={(e) => {
+                                  const next = [...draftQuestions];
+                                  next[qIdx] = { ...q, markingScheme: e.target.value.slice(0, 2000) };
+                                  setDraftQuestions(next);
+                                }}
+                                placeholder="Describe the expected core points, concepts, and reasoning steps. AI grading uses this marking scheme to measure student answer correlation fairly without being harsh on valid wording or too lenient on vague guesses."
+                                className="w-full px-3.5 py-2 text-xs leading-relaxed border border-slate-300 rounded-lg bg-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-medium text-slate-600 mb-1">
+                                Key Concepts / Reference Terms (Optional, comma-separated)
+                              </label>
+                              <input
+                                type="text"
+                                value={(q.acceptedAnswers || []).join(', ')}
+                                onChange={(e) => {
+                                  const next = [...draftQuestions];
+                                  next[qIdx] = {
+                                    ...q,
+                                    acceptedAnswers: e.target.value.split(',').map((s) => s.trimStart()),
+                                  };
+                                  setDraftQuestions(next);
+                                }}
+                                placeholder="e.g., chlorophyll, sunlight, glucose, oxygen"
+                                className="w-full px-3.5 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white"
+                              />
+                            </div>
+                          </div>
+                        ) : q.questionType === 'fill_in_gap' ? (
+                          <div className="space-y-2.5">
+                            <div>
+                              <label className="block text-xs font-medium text-slate-700 mb-1">
+                                Accepted Answer(s) — separate multiple accepted variants with commas (case-insensitive)
+                              </label>
+                              <input
+                                type="text"
+                                value={(q.acceptedAnswers || []).join(', ')}
+                                onChange={(e) => {
+                                  const next = [...draftQuestions];
+                                  next[qIdx] = {
+                                    ...q,
+                                    acceptedAnswers: e.target.value.split(',').map((s) => s.trimStart()),
+                                  };
+                                  setDraftQuestions(next);
+                                }}
+                                placeholder="e.g., Newton, N"
+                                className="w-full px-3.5 py-2 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-medium text-slate-600 mb-1">
+                                Marking Scheme Correlation Note (Optional — guides partial credit &amp; phrasing judgment)
+                              </label>
+                              <input
+                                type="text"
+                                value={q.markingScheme || ''}
+                                onChange={(e) => {
+                                  const next = [...draftQuestions];
+                                  next[qIdx] = { ...q, markingScheme: e.target.value.slice(0, 2000) };
+                                  setDraftQuestions(next);
+                                }}
+                                placeholder="e.g., Accept equivalent units or concise phrasing describing upward force"
+                                className="w-full px-3.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-700"
+                              />
+                            </div>
                           </div>
                         ) : (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1906,12 +2431,16 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={savingBroadsheet || Object.keys(testScoreEdits).length === 0}
+                    disabled={
+                      savingBroadsheet ||
+                      (Object.keys(testScoreEdits).length === 0 &&
+                        Object.keys(examScoreEdits).length === 0)
+                    }
                     onClick={handleSaveTestScores}
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
                   >
                     <Save className="w-3.5 h-3.5" />
-                    {savingBroadsheet ? 'Saving...' : 'Save Test Scores'}
+                    {savingBroadsheet ? 'Saving...' : 'Save Scores'}
                   </button>
                 </div>
               </div>
@@ -1930,15 +2459,20 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                         setBsClassId(code);
                         const cls = classList.find((c) => c.code === code);
                         if (cls?.subjects[0]) setBsSubject(cls.subjects[0]);
+                        setExamScoreEdits({});
                         setTestScoreEdits({});
                         setTestRemarkEdits({});
                       }}
                       className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                     >
-                      {classList.map((c) => (
-                        <option key={c.code} value={c.code}>
-                          {c.code} — {c.name}
-                        </option>
+                      {groupedClasses.map((grp) => (
+                        <optgroup key={grp.id} label={grp.label}>
+                          {grp.classes.map((c) => (
+                            <option key={c.code} value={c.code}>
+                              {c.code} — {c.name}
+                            </option>
+                          ))}
+                        </optgroup>
                       ))}
                     </select>
                   </div>
@@ -1950,6 +2484,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       value={bsSubject}
                       onChange={(e) => {
                         setBsSubject(e.target.value);
+                        setExamScoreEdits({});
                         setTestScoreEdits({});
                       }}
                       className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
@@ -2022,7 +2557,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                           <th className="py-3 px-4 w-14">Pos.</th>
                           <th className="py-3 px-4">Student Name</th>
                           <th className="py-3 px-4 text-right">Test (/30)</th>
-                          <th className="py-3 px-4 text-right">Exam (/70 Auto)</th>
+                          <th className="py-3 px-4 text-right">Exam (/70)</th>
                           <th className="py-3 px-4 text-right">Total (/100)</th>
                           <th className="py-3 px-4 text-center">Grade</th>
                         </tr>
@@ -2030,10 +2565,14 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       <tbody className="divide-y divide-slate-200 tabular-nums">
                         {mergedBroadsheetRows.map((row, idx) => {
                           const grade = computeGrade(row.totalScore);
-                          const inputVal =
+                          const inputTestVal =
                             testScoreEdits[row.studentKey] !== undefined
                               ? testScoreEdits[row.studentKey]
                               : String(row.testScore);
+                          const inputExamVal =
+                            examScoreEdits[row.studentKey] !== undefined
+                              ? examScoreEdits[row.studentKey]
+                              : String(row.examScore);
                           return (
                             <tr key={row.studentKey} className="hover:bg-slate-50/70">
                               <td className="py-3 px-4 font-mono text-xs text-slate-500">
@@ -2048,23 +2587,41 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                                   min={0}
                                   max={30}
                                   step={0.5}
-                                  value={inputVal}
+                                  value={inputTestVal}
                                   onChange={(e) =>
                                     setTestScoreEdits((prev) => ({
                                       ...prev,
                                       [row.studentKey]: e.target.value,
                                     }))
                                   }
+                                  aria-label={`Test score out of 30 for ${row.studentName}`}
                                   className="no-print w-20 px-2.5 py-1 text-right font-mono text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
                                 />
                                 <span className="hidden print-only font-mono">
                                   {row.testScore.toFixed(1)}
                                 </span>
                               </td>
-                              <td className="py-3 px-4 text-right font-mono text-slate-700">
-                                <span>{row.examScore.toFixed(1)}</span>
-                                <span className="block text-[11px] font-sans text-slate-400">
-                                  {row.examRecordedAuto ? 'Auto CBT' : 'Pending'}
+                              <td className="py-3 px-4 text-right">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={70}
+                                  step={0.5}
+                                  value={inputExamVal}
+                                  onChange={(e) =>
+                                    setExamScoreEdits((prev) => ({
+                                      ...prev,
+                                      [row.studentKey]: e.target.value,
+                                    }))
+                                  }
+                                  aria-label={`Exam score out of 70 for ${row.studentName}`}
+                                  className="no-print w-20 px-2.5 py-1 text-right font-mono text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                />
+                                <span className="hidden print-only font-mono">
+                                  {row.examScore.toFixed(1)}
+                                </span>
+                                <span className="no-print block text-[11px] font-sans text-slate-400 mt-0.5">
+                                  {row.examRecordedAuto ? 'Auto CBT' : row.examScore > 0 ? 'Teacher Decided' : 'Editable'}
                                 </span>
                               </td>
                               <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">

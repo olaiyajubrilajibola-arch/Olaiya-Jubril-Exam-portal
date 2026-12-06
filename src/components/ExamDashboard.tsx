@@ -26,9 +26,12 @@ import {
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
+  AssessmentType,
   Exam,
   ExamAttempt,
   ExamSession,
+  getAssessmentTypeLabel,
+  getExamMaxMarks,
   RosterStudent,
   UserProfile,
 } from '../types';
@@ -43,6 +46,7 @@ interface ExamDashboardProps {
   initialExamId?: string | null;
   onNavigateToConverter?: () => void;
   onNavigateToBroadsheet?: (classId: string, subject: string) => void;
+  onGradeAttempt?: (attempt: ExamAttempt) => void;
 }
 
 type ExamFilter = 'all' | 'published' | 'draft' | 'closed';
@@ -54,6 +58,8 @@ interface CandidateProgressRow {
   examTitle: string;
   subject: string;
   classId: string;
+  assessmentType?: AssessmentType;
+  maxMarks?: number;
   studentUid: string;
   studentName: string;
   admissionNo: string;
@@ -100,6 +106,7 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
   initialExamId,
   onNavigateToConverter,
   onNavigateToBroadsheet,
+  onGradeAttempt,
 }) => {
   const [examFilter, setExamFilter] = useState<ExamFilter>('all');
   const [selectedExamId, setSelectedExamId] = useState<string>(initialExamId || 'all');
@@ -200,6 +207,8 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
           examTitle: selectedExam.title,
           subject: selectedExam.subject,
           classId: selectedExam.classId,
+          assessmentType: selectedExam.assessmentType,
+          maxMarks: getExamMaxMarks(selectedExam),
           studentUid: student.linkedUid || '',
           studentName: student.fullName,
           admissionNo: student.admissionNo,
@@ -220,6 +229,7 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
     // 2. Overlay live examSessions
     for (const sess of examSessions) {
       if (!targetExamIds.has(sess.examId)) continue;
+      const parentExam = examById.get(sess.examId);
       const key = `${sess.examId}__${sess.studentUid}`;
       // Remove any matching roster-only placeholder by admissionNo or studentName
       const normSessName = sess.studentName.trim().toLowerCase();
@@ -246,6 +256,8 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
         examTitle: sess.examTitle,
         subject: sess.subject,
         classId: sess.classId,
+        assessmentType: parentExam?.assessmentType,
+        maxMarks: getExamMaxMarks(parentExam),
         studentUid: sess.studentUid,
         studentName: sess.studentName,
         admissionNo: sess.admissionNo,
@@ -295,6 +307,8 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
         examTitle: att.examTitle || parentExam?.title || 'CBT Examination',
         subject: att.subject,
         classId: att.classId,
+        assessmentType: att.assessmentType || parentExam?.assessmentType,
+        maxMarks: att.maxMarks || getExamMaxMarks(parentExam),
         studentUid: att.studentUid,
         studentName: att.studentName,
         admissionNo: att.admissionNo,
@@ -629,7 +643,7 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
           <p className="font-mono text-2xl font-bold text-emerald-700 mt-1 tabular-nums">
             {submittedCount}
           </p>
-          <p className="text-xs text-slate-500 mt-1">Auto-synced (/70)</p>
+          <p className="text-xs text-slate-500 mt-1">Auto-scored CBT submissions</p>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-5">
           <p className="text-xs font-medium text-slate-500">Manually Closed</p>
@@ -724,7 +738,7 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
                             {exam.title}
                           </p>
                           <p className="text-xs text-slate-500 mt-0.5">
-                            {exam.classId} · {exam.subject} · {exam.questionCount} Qs
+                            {exam.classId} · {exam.subject} · {getAssessmentTypeLabel(exam.assessmentType)} · {getExamMaxMarks(exam)} Marks · {exam.questionCount} Qs
                           </p>
                         </button>
                       </td>
@@ -961,7 +975,7 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
                   <th className="py-3 px-4">Session Status</th>
                   <th className="py-3 px-4">Progress</th>
                   <th className="py-3 px-4 text-right">Time Left</th>
-                  <th className="py-3 px-4 text-right">Score (/70)</th>
+                  <th className="py-3 px-4 text-right">Score</th>
                   <th className="py-3 px-5 text-right">Invigilator Action</th>
                 </tr>
               </thead>
@@ -989,7 +1003,9 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
                       {!selectedExam && (
                         <td className="py-3.5 px-4">
                           <p className="font-medium text-slate-800">{row.examTitle}</p>
-                          <p className="text-xs text-slate-500">{row.subject}</p>
+                          <p className="text-xs text-slate-500">
+                            {row.subject} · {getAssessmentTypeLabel(row.assessmentType)}
+                          </p>
                         </td>
                       )}
 
@@ -1087,7 +1103,13 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
 
                       <td className="py-3.5 px-4 text-right font-mono font-semibold">
                         {row.examScore !== null ? (
-                          <span className="text-slate-900">{row.examScore.toFixed(1)}</span>
+                          <span className="text-slate-900">
+                            {row.examScore.toFixed(1)}
+                            <span className="text-xs font-normal text-slate-400">
+                              {' '}
+                              / {row.maxMarks || 70}
+                            </span>
+                          </span>
                         ) : (
                           <span className="text-slate-400 font-normal">—</span>
                         )}
@@ -1129,7 +1151,17 @@ export const ExamDashboard: React.FC<ExamDashboardProps> = ({
                             Reopen Session
                           </button>
                         ) : row.status === 'submitted' ? (
-                          <span className="text-xs text-slate-500">Recorded</span>
+                          row.attempt && onGradeAttempt ? (
+                            <button
+                              type="button"
+                              onClick={() => onGradeAttempt(row.attempt!)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg whitespace-nowrap shrink-0"
+                            >
+                              Grade / Edit Score
+                            </button>
+                          ) : (
+                            <span className="text-xs text-slate-500">Recorded</span>
+                          )
                         ) : (
                           <span className="text-xs text-slate-400">Awaiting Start</span>
                         )}

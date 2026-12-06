@@ -24,6 +24,7 @@ import {
   GraduationCap,
   Lock,
   LogOut,
+  PenTool,
   Play,
   Printer,
   Shield,
@@ -31,6 +32,7 @@ import {
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
+  AssessmentType,
   BroadsheetEntry,
   buildBroadsheetId,
   buildExamSessionId,
@@ -40,6 +42,9 @@ import {
   ExamAttempt,
   ExamQuestion,
   ExamSession,
+  getAssessmentTypeLabel,
+  getExamMaxMarks,
+  isExternalOtherExamType,
   isQuestionAnswerCorrect,
   roundScore,
   sanitizeId,
@@ -49,6 +54,7 @@ import {
 import { formatDuration, formatTimestamp } from '../utils/schoolData';
 import { PrintableResultSlip } from './PrintableResultSlip';
 import { StudentGradeTrendChart } from './StudentGradeTrendChart';
+import { StudentWhiteboard } from './StudentWhiteboard';
 
 interface StudentDashboardProps {
   profile: UserProfile;
@@ -57,7 +63,7 @@ interface StudentDashboardProps {
   onSwitchToAdmin?: () => void;
 }
 
-type StudentTab = 'exams' | 'results' | 'trends' | 'profile';
+type StudentTab = 'exams' | 'results' | 'trends' | 'whiteboard' | 'profile';
 
 export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   profile,
@@ -67,6 +73,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<StudentTab>('exams');
   const [classFilter, setClassFilter] = useState<'my_class' | 'all'>('my_class');
+  const [assessmentFilter, setAssessmentFilter] = useState<'all' | AssessmentType | 'other_mocks'>('all');
   const [exams, setExams] = useState<Exam[]>([]);
   const [attempts, setAttempts] = useState<ExamAttempt[]>([]);
   const [sessions, setSessions] = useState<ExamSession[]>([]);
@@ -89,6 +96,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [submissionNotice, setSubmissionNotice] = useState<string | null>(null);
   const [showPassagePanel, setShowPassagePanel] = useState(true);
   const [passageLargeText, setPassageLargeText] = useState(false);
+  const [showExamWhiteboard, setShowExamWhiteboard] = useState(false);
+  const [whiteboardPages, setWhiteboardPages] = useState<Record<number, string>>({});
+  const [studyWhiteboardUrl, setStudyWhiteboardUrl] = useState('');
 
   // Refs to ensure timer expiry & teacher closure always read latest answers and never double-submit
   const examEndTimeMsRef = useRef<number>(0);
@@ -235,9 +245,21 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   }, [broadsheets]);
 
   const filteredExams = useMemo(() => {
-    if (classFilter === 'all' || !profile.classId) return exams;
-    return exams.filter((e) => e.classId === profile.classId);
-  }, [exams, classFilter, profile.classId]);
+    return exams.filter((e) => {
+      if (classFilter === 'my_class' && profile.classId && e.classId !== profile.classId) {
+        return false;
+      }
+      if (assessmentFilter !== 'all') {
+        const effectiveType = e.assessmentType || 'termly_exam';
+        if (assessmentFilter === 'other_mocks') {
+          if (!isExternalOtherExamType(effectiveType)) return false;
+        } else if (effectiveType !== assessmentFilter) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [exams, classFilter, assessmentFilter, profile.classId]);
 
   const submitExamPayload = useCallback(
     async (
@@ -249,17 +271,20 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       closureNote?: string
     ) => {
       const totalQuestions = questions.length;
+      const maxMarks = getExamMaxMarks(exam);
+      const assessmentType: AssessmentType = exam.assessmentType || 'termly_exam';
+      const isTermlyExam = assessmentType === 'termly_exam';
       let correctCount = 0;
 
       const normalizedAnswers = questions.map((q, idx) => {
-        const val = String(rawAnswers[idx] ?? '').slice(0, 500);
+        const val = String(rawAnswers[idx] ?? '').slice(0, 2500);
         if (isQuestionAnswerCorrect(q, val)) {
           correctCount++;
         }
         return val;
       });
 
-      let examScore = roundScore((correctCount / Math.max(1, totalQuestions)) * 70);
+      let examScore = roundScore((correctCount / Math.max(1, totalQuestions)) * maxMarks);
       let gradedByAi = false;
       let aiFeedback = '';
       let itemPoints: number[] = questions.map((q, idx) =>
@@ -267,13 +292,14 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       );
       let itemFeedbacks: string[] = [];
 
-      const hasUnmatchedGapAnswers = questions.some((q, idx) => {
-        if (q.questionType !== 'fill_in_gap') return false;
+      const hasOpenOrUnmatchedAnswers = questions.some((q, idx) => {
         const val = normalizedAnswers[idx].trim();
-        return Boolean(val) && !isQuestionAnswerCorrect(q, val);
+        if (!val) return false;
+        if (q.questionType === 'written') return true;
+        return q.questionType === 'fill_in_gap' && !isQuestionAnswerCorrect(q, val);
       });
 
-      if (exam.autoGrade !== false && hasUnmatchedGapAnswers && getApiToken) {
+      if (exam.autoGrade !== false && hasOpenOrUnmatchedAnswers && getApiToken) {
         try {
           const token = await getApiToken();
           if (token) {
@@ -289,6 +315,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 studentName: profile.displayName,
                 comprehensionPassage: exam.comprehensionPassage || '',
                 allowAiSemantic: true,
+                maxMarks,
                 items: questions.map((q, idx) => ({
                   index: idx,
                   questionType: q.questionType,
@@ -296,6 +323,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                   options: q.options,
                   correctIndex: q.correctIndex,
                   acceptedAnswers: q.acceptedAnswers,
+                  markingScheme: q.markingScheme || '',
                   studentAnswer: normalizedAnswers[idx],
                 })),
               }),
@@ -312,7 +340,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               };
               if (typeof graded.correctCount === 'number' && typeof graded.examScore === 'number') {
                 correctCount = Math.max(0, Math.min(totalQuestions, roundScore(graded.correctCount)));
-                examScore = Math.max(0, Math.min(70, roundScore(graded.examScore)));
+                examScore = Math.max(0, Math.min(maxMarks, roundScore(graded.examScore)));
                 gradedByAi = Boolean(graded.gradedByAi);
                 aiFeedback = String(graded.overallFeedback || '').slice(0, 800);
                 if (Array.isArray(graded.itemPoints) && graded.itemPoints.length === totalQuestions) {
@@ -337,6 +365,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         subject: exam.subject,
         classId: exam.classId,
         term: exam.term,
+        assessmentType,
+        maxMarks,
         teacherId: exam.teacherId,
         studentUid: profile.uid,
         studentName: profile.displayName,
@@ -374,10 +404,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         }
       }
 
-      const broadsheetId = buildBroadsheetId(exam.classId, exam.subject, studentKey);
-      const broadsheetRef = doc(db, 'broadsheets', broadsheetId);
-      const existingBroadsheetSnap = await getDoc(broadsheetRef);
-
       const sessionId = buildExamSessionId(exam.id, profile.uid);
       const sessionRef = doc(db, 'examSessions', sessionId);
       const existingSessionSnap = await getDoc(sessionRef);
@@ -409,43 +435,49 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         }
       }
 
-      if (existingBroadsheetSnap.exists()) {
-        const prev = existingBroadsheetSnap.data() as BroadsheetEntry;
-        const preservedTestScore = roundScore(prev.testScore || 0);
-        const newTotal = roundScore(examScore + preservedTestScore);
-        batch.update(broadsheetRef, {
-          studentUid: profile.uid,
-          examScore,
-          totalScore: newTotal,
-          grade: computeGrade(newTotal),
-          examId: exam.id,
-          lastAttemptId: attemptId,
-          examRecordedAuto: true,
-          updatedBy: profile.uid,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        const newBroadsheet: Omit<BroadsheetEntry, 'id'> = {
-          classId: exam.classId,
-          subject: exam.subject,
-          term: exam.term,
-          studentKey,
-          studentUid: profile.uid,
-          studentName: profile.displayName,
-          admissionNo: profile.identifier || '',
-          teacherId: exam.teacherId,
-          examId: exam.id,
-          lastAttemptId: attemptId,
-          examScore,
-          testScore: 0,
-          totalScore: examScore,
-          grade: computeGrade(examScore),
-          examRecordedAuto: true,
-          updatedBy: profile.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-        batch.set(broadsheetRef, newBroadsheet);
+      if (isTermlyExam) {
+        const broadsheetId = buildBroadsheetId(exam.classId, exam.subject, studentKey);
+        const broadsheetRef = doc(db, 'broadsheets', broadsheetId);
+        const existingBroadsheetSnap = await getDoc(broadsheetRef);
+
+        if (existingBroadsheetSnap.exists()) {
+          const prev = existingBroadsheetSnap.data() as BroadsheetEntry;
+          const preservedTestScore = roundScore(prev.testScore || 0);
+          const newTotal = roundScore(examScore + preservedTestScore);
+          batch.update(broadsheetRef, {
+            studentUid: profile.uid,
+            examScore,
+            totalScore: newTotal,
+            grade: computeGrade(newTotal),
+            examId: exam.id,
+            lastAttemptId: attemptId,
+            examRecordedAuto: true,
+            updatedBy: profile.uid,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          const newBroadsheet: Omit<BroadsheetEntry, 'id'> = {
+            classId: exam.classId,
+            subject: exam.subject,
+            term: exam.term,
+            studentKey,
+            studentUid: profile.uid,
+            studentName: profile.displayName,
+            admissionNo: profile.identifier || '',
+            teacherId: exam.teacherId,
+            examId: exam.id,
+            lastAttemptId: attemptId,
+            examScore,
+            testScore: 0,
+            totalScore: examScore,
+            grade: computeGrade(examScore),
+            examRecordedAuto: true,
+            updatedBy: profile.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          batch.set(broadsheetRef, newBroadsheet);
+        }
       }
 
       await batch.commit();
@@ -461,6 +493,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       setRunningExam(null);
       setRunningQuestions([]);
       setShowSubmitModal(false);
+      setShowExamWhiteboard(false);
+      setWhiteboardPages({});
       setRunnerNotice(null);
       if (reason === 'closed_by_teacher') {
         setSubmissionNotice(
@@ -598,7 +632,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     const timer = window.setTimeout(() => {
       if (!sessionActiveRef.current) return;
       const sanitizedAnswers = runningQuestions.map((_, idx) =>
-        String(answers[idx] ?? '').slice(0, 500)
+        String(answers[idx] ?? '').slice(0, 2500)
       );
       const answeredCount = sanitizedAnswers.filter((a) => a.trim().length > 0).length;
       const flaggedCount = flagged.filter(Boolean).length;
@@ -632,8 +666,15 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           return {
             ...raw,
             id: d.id,
-            questionType: raw.questionType || (raw.options && raw.options.length > 0 ? 'obj' : 'fill_in_gap'),
+            questionType:
+              raw.questionType ||
+              (raw.options && raw.options.length > 0
+                ? 'obj'
+                : raw.markingScheme
+                ? 'written'
+                : 'fill_in_gap'),
             acceptedAnswers: raw.acceptedAnswers || [],
+            markingScheme: raw.markingScheme || '',
             options: raw.options || [],
           };
         })
@@ -733,6 +774,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       setSecondsRemaining(remainingNow);
       setTotalExamSeconds(effectiveTotalSec);
       setShowPassagePanel(true);
+      setShowExamWhiteboard(false);
+      setWhiteboardPages({});
       setShowSubmitModal(false);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `examSessions/${exam.id}`);
@@ -757,8 +800,15 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             return {
               ...raw,
               id: d.id,
-              questionType: raw.questionType || (raw.options && raw.options.length > 0 ? 'obj' : 'fill_in_gap'),
+              questionType:
+                raw.questionType ||
+                (raw.options && raw.options.length > 0
+                  ? 'obj'
+                  : raw.markingScheme
+                  ? 'written'
+                  : 'fill_in_gap'),
               acceptedAnswers: raw.acceptedAnswers || [],
+              markingScheme: raw.markingScheme || '',
               options: raw.options || [],
             };
           })
@@ -772,8 +822,12 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   // --- Active CBT Exam Runner View ---
   if (runningExam && runningQuestions.length > 0) {
     const activeQuestion = runningQuestions[currentIdx];
+    const isWrittenQuestion = activeQuestion.questionType === 'written';
     const isGapQuestion = activeQuestion.questionType === 'fill_in_gap';
     const hasPassage = Boolean(runningExam.comprehensionPassage?.trim());
+    const activeMaxMarks = getExamMaxMarks(runningExam);
+    const activeAssessmentLabel = getAssessmentTypeLabel(runningExam.assessmentType);
+    const isTermlyPaper = !runningExam.assessmentType || runningExam.assessmentType === 'termly_exam';
     const answeredCount = answers.filter((a) => a.trim().length > 0).length;
     const isTimeLow = secondsRemaining < 300;
     const isTimeCritical = secondsRemaining <= 60;
@@ -791,11 +845,24 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 {runningExam.title}
               </p>
               <p className="text-xs text-slate-500 truncate">
-                {runningExam.subject} · {runningExam.classId} · 70 Marks · {runningExam.autoGrade !== false ? 'Auto-Graded' : 'CBT Exam'} · Auto-submits at 00:00
+                {runningExam.subject} · {runningExam.classId} · {activeAssessmentLabel} · {activeMaxMarks} Marks · {runningExam.autoGrade !== false ? 'Auto-Graded' : 'CBT Paper'} · Auto-submits at 00:00
               </p>
             </div>
 
-            <div className="flex items-center gap-3 shrink-0">
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowExamWhiteboard((prev) => !prev)}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                  showExamWhiteboard
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <PenTool className="w-3.5 h-3.5" />
+                <span>{showExamWhiteboard ? 'Hide Whiteboard' : 'Whiteboard'}</span>
+              </button>
+
               {hasPassage && (
                 <button
                   type="button"
@@ -903,7 +970,11 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                   </span>
                   <span className="text-xs text-slate-400" aria-hidden="true">·</span>
                   <span className="text-xs font-medium text-slate-600">
-                    {isGapQuestion ? 'Fill in the Gap' : 'Objective (OBJ)'}
+                    {isWrittenQuestion
+                      ? 'Written Response (Marking Scheme)'
+                      : isGapQuestion
+                      ? 'Fill in the Gap'
+                      : 'Objective (OBJ)'}
                   </span>
                 </div>
                 <button
@@ -928,13 +999,42 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 {activeQuestion.prompt}
               </p>
 
-              {isGapQuestion ? (
+              {isWrittenQuestion ? (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Write your full response / explanation below
+                    </label>
+                    <span className="text-xs font-mono text-slate-500 tabular-nums">
+                      {(answers[currentIdx] || '').length} / 2,500
+                    </span>
+                  </div>
+                  <textarea
+                    rows={6}
+                    maxLength={2500}
+                    autoFocus
+                    value={answers[currentIdx] || ''}
+                    onChange={(e) => {
+                      const next = [...answers];
+                      next[currentIdx] = e.target.value;
+                      answersRef.current = next;
+                      setAnswers(next);
+                    }}
+                    placeholder="Explain your answer clearly in complete sentences or show key steps..."
+                    className="w-full px-4 py-3 text-sm sm:text-base border border-slate-300 rounded-lg bg-white text-slate-900 leading-relaxed focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  <p className="text-xs text-slate-500">
+                    Evaluated fairly against the teacher&apos;s marking scheme for key concept correlation, with partial credit awarded for partially complete answers.
+                  </p>
+                </div>
+              ) : isGapQuestion ? (
                 <div className="space-y-3">
                   <label className="block text-xs font-semibold text-slate-700">
                     Enter your answer to fill the gap
                   </label>
                   <input
                     type="text"
+                    maxLength={500}
                     autoFocus
                     value={answers[currentIdx] || ''}
                     onChange={(e) => {
@@ -1023,6 +1123,23 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 )}
               </div>
             </section>
+
+            {/* Collapsible Interactive Scratchpad Whiteboard per Question */}
+            {showExamWhiteboard && (
+              <StudentWhiteboard
+                compact
+                valueDataUrl={whiteboardPages[currentIdx] || ''}
+                onChangeDataUrl={(url) =>
+                  setWhiteboardPages((prev) => ({
+                    ...prev,
+                    [currentIdx]: url,
+                  }))
+                }
+                title={`Rough Work Whiteboard — Question ${currentIdx + 1}`}
+                subtitle="Sketch diagrams, show working steps, or draw shapes. Saved per question during your sitting."
+                onClose={() => setShowExamWhiteboard(false)}
+              />
+            )}
 
             {/* Compact Question Navigator when Passage Split-View is Active */}
             {hasPassage && showPassagePanel && (
@@ -1134,7 +1251,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               <p className="text-sm text-slate-600 tabular-nums">
                 You have answered <span className="font-semibold text-slate-900">{answeredCount}</span> out of{' '}
                 <span className="font-semibold text-slate-900">{runningQuestions.length}</span> questions.
-                Once submitted, your score out of 70 will be automatically recorded into the class broadsheet.
+                Once submitted, your score out of {activeMaxMarks} will be automatically recorded
+                {isTermlyPaper ? ' into the class broadsheet.' : ' to your assessment record.'}
               </p>
               <div className="flex items-center justify-end gap-3 pt-2">
                 <button
@@ -1228,6 +1346,22 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             <button
               type="button"
               onClick={() => {
+                setActiveTab('whiteboard');
+                setSelectedAttempt(null);
+              }}
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'whiteboard'
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <PenTool className="w-4 h-4 shrink-0" />
+              <span>Study Whiteboard</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
                 setActiveTab('profile');
                 setSelectedAttempt(null);
               }}
@@ -1308,6 +1442,16 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => {
+                setActiveTab('whiteboard');
+                setSelectedAttempt(null);
+              }}
+              className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-slate-100 text-slate-800 whitespace-nowrap shrink-0"
+            >
+              Draw
+            </button>
+            <button
+              type="button"
               onClick={onSignOut}
               className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-slate-100 text-slate-800 whitespace-nowrap shrink-0"
             >
@@ -1352,56 +1496,85 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             />
           ) : activeTab === 'exams' ? (
             <div className="space-y-6">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                 <div>
                   <h1 className="font-display text-2xl font-bold text-slate-900">
-                    Scheduled CBT Examinations
+                    Scheduled CBT Assessments
                   </h1>
                   <p className="text-sm text-slate-600 mt-1">
-                    Each exam is automatically graded out of 70 marks and combined with your 30-mark class test.
+                    Take termly exams (/70 combined with 30-mark test), monthly assessments, weekly assignments, GCSE Mock Tests, NAT5 Mock Tests, and other exams.
                   </p>
                 </div>
 
-                <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg self-start sm:self-auto">
-                  <button
-                    type="button"
-                    onClick={() => setClassFilter('my_class')}
-                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                      classFilter === 'my_class'
-                        ? 'bg-white text-slate-900 shadow-sm'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    My Class ({profile.classId || 'All'})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setClassFilter('all')}
-                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                      classFilter === 'all'
-                        ? 'bg-white text-slate-900 shadow-sm'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    All Classes
-                  </button>
+                <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
+                  <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+                    {(
+                      [
+                        { id: 'all', label: 'All Types' },
+                        { id: 'termly_exam', label: 'Termly' },
+                        { id: 'monthly_assessment', label: 'Monthly' },
+                        { id: 'weekly_assignment', label: 'Weekly' },
+                        { id: 'gcse_mock', label: 'GCSE Mock' },
+                        { id: 'nat5_mock', label: 'NAT5 Mock' },
+                        { id: 'other_mocks', label: 'Other Exams' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setAssessmentFilter(opt.id)}
+                        className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                          assessmentFilter === opt.id
+                            ? 'bg-white text-slate-900 shadow-sm'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+                    <button
+                      type="button"
+                      onClick={() => setClassFilter('my_class')}
+                      className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        classFilter === 'my_class'
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      My Class ({profile.classId || 'All'})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setClassFilter('all')}
+                      className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        classFilter === 'all'
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      All Classes
+                    </button>
+                  </div>
                 </div>
               </div>
 
               {loading ? (
                 <div className="bg-white border border-slate-200 rounded-xl p-8 text-sm text-slate-500">
-                  Loading published examinations...
+                  Loading published assessments...
                 </div>
               ) : filteredExams.length === 0 ? (
                 <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
                   <BookOpen className="w-8 h-8 text-slate-400 mx-auto mb-3" />
                   <h2 className="font-display text-base font-semibold text-slate-900">
-                    No Published CBT Exams Found
+                    No Published CBT Assessments Found
                   </h2>
                   <p className="text-sm text-slate-500 mt-1">
                     {classFilter === 'my_class'
-                      ? `No active CBT exams have been published for ${profile.classId} yet. You can switch to "All Classes" or check back shortly.`
-                      : 'Teachers have not published any CBT exams yet.'}
+                      ? `No active assessments match your filter for ${profile.classId} yet. Switch to "All Classes" or clear the type filter.`
+                      : 'Teachers have not published any assessments matching this filter yet.'}
                   </p>
                 </div>
               ) : (
@@ -1410,7 +1583,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     <table className="w-full text-sm text-left">
                       <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
                         <tr>
-                          <th className="py-3.5 px-5">Examination & Subject</th>
+                          <th className="py-3.5 px-5">Assessment & Subject</th>
                           <th className="py-3.5 px-4">Class</th>
                           <th className="py-3.5 px-4 text-right">Questions</th>
                           <th className="py-3.5 px-4 text-right">Duration</th>
@@ -1422,6 +1595,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                         {filteredExams.map((exam) => {
                           const completed = attemptByExamId.get(exam.id);
                           const liveSession = sessionByExamId.get(exam.id);
+                          const examMaxMarks = getExamMaxMarks(exam);
+                          const assessmentLabel = getAssessmentTypeLabel(exam.assessmentType);
                           const isClosedByTeacher =
                             !completed && liveSession?.status === 'closed_by_teacher';
                           const isInProgress =
@@ -1431,7 +1606,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                               <td className="py-4 px-5">
                                 <p className="font-semibold text-slate-900">{exam.title}</p>
                                 <p className="text-xs text-slate-500 mt-0.5">
-                                  {exam.subject} · {exam.term} · 70 Marks
+                                  {exam.subject} · {assessmentLabel} · {examMaxMarks} Marks · {exam.term}
+                                  {exam.dueDate ? ` · Due ${exam.dueDate}` : ''}
                                   {exam.comprehensionPassage?.trim() ? ' · Includes Reading Passage' : ''}
                                 </p>
                               </td>
@@ -1448,7 +1624,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                                 {completed ? (
                                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700">
                                     <CheckCircle2 className="w-3.5 h-3.5" />
-                                    Completed ({completed.examScore}/70)
+                                    Completed ({completed.examScore}/{completed.maxMarks || examMaxMarks})
                                   </span>
                                 ) : isClosedByTeacher ? (
                                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-red-700">
@@ -1559,10 +1735,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     <table className="w-full text-sm text-left">
                       <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
                         <tr>
-                          <th className="py-3.5 px-5">Subject & Exam</th>
+                          <th className="py-3.5 px-5">Subject & Assessment</th>
                           <th className="py-3.5 px-4">Class</th>
                           <th className="py-3.5 px-4 text-right">Test (/30)</th>
-                          <th className="py-3.5 px-4 text-right">Exam (/70)</th>
+                          <th className="py-3.5 px-4 text-right">Assessment Score</th>
                           <th className="py-3.5 px-4 text-right">Total (/100)</th>
                           <th className="py-3.5 px-4 text-center">Grade</th>
                           <th className="py-3.5 px-5 text-right">Slip</th>
@@ -1570,29 +1746,34 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                       </thead>
                       <tbody className="divide-y divide-slate-200 tabular-nums">
                         {attempts.map((att) => {
+                          const parentExam = exams.find((e) => e.id === att.examId);
+                          const isTermly =
+                            !att.assessmentType || att.assessmentType === 'termly_exam';
+                          const attMax = att.maxMarks || getExamMaxMarks(parentExam);
                           const bs = broadsheetBySubjectKey.get(`${att.classId}_${att.subject}`);
-                          const testScore = roundScore(bs?.testScore ?? 0);
-                          const total = roundScore(att.examScore + testScore);
-                          const grade = computeGrade(total);
+                          const testScore = isTermly ? roundScore(bs?.testScore ?? 0) : 0;
+                          const total = isTermly ? roundScore(att.examScore + testScore) : att.examScore;
+                          const grade = isTermly ? computeGrade(total) : '—';
                           return (
                             <tr key={att.id} className="hover:bg-slate-50/70">
                               <td className="py-4 px-5">
                                 <p className="font-semibold text-slate-900">{att.subject}</p>
                                 <p className="text-xs text-slate-500 mt-0.5">
-                                  {att.examTitle} · {formatTimestamp(att.submittedAt)}
+                                  {att.examTitle} · {getAssessmentTypeLabel(att.assessmentType)} · {formatTimestamp(att.submittedAt)}
                                 </p>
                               </td>
                               <td className="py-4 px-4 font-mono text-xs text-slate-700">
                                 {att.classId}
                               </td>
                               <td className="py-4 px-4 text-right font-mono text-slate-700">
-                                {testScore.toFixed(1)}
+                                {isTermly ? testScore.toFixed(1) : '—'}
                               </td>
                               <td className="py-4 px-4 text-right font-mono font-medium text-slate-900">
-                                {att.examScore.toFixed(1)}
+                                {att.examScore.toFixed(1)}{' '}
+                                <span className="text-xs text-slate-400 font-normal">/ {attMax}</span>
                               </td>
                               <td className="py-4 px-4 text-right font-mono font-bold text-blue-700">
-                                {total.toFixed(1)}
+                                {isTermly ? total.toFixed(1) : '—'}
                               </td>
                               <td className="py-4 px-4 text-center font-mono font-bold text-slate-900">
                                 {grade}
@@ -1633,6 +1814,24 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 loading={loading}
                 onOpenAttemptSlip={handleOpenResultSlip}
                 onNavigateToExams={() => setActiveTab('exams')}
+              />
+            </div>
+          ) : activeTab === 'whiteboard' ? (
+            <div className="space-y-6">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-slate-900">
+                  Interactive Study Whiteboard
+                </h1>
+                <p className="text-sm text-slate-600 mt-1">
+                  Draw diagrams, practice equations, annotate formulas, switch paper styles, and download your rough-work sheets as PNGs.
+                </p>
+              </div>
+
+              <StudentWhiteboard
+                valueDataUrl={studyWhiteboardUrl}
+                onChangeDataUrl={setStudyWhiteboardUrl}
+                title="Personal Study Scratchpad"
+                subtitle="Choose Pen, Highlighter, Line, Shapes, Text Note, or Ruled/Grid/Chalkboard backgrounds."
               />
             </div>
           ) : (

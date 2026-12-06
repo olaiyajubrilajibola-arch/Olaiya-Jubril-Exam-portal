@@ -3,6 +3,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   onSnapshot,
   query,
   serverTimestamp,
@@ -33,8 +34,10 @@ import {
   BroadsheetEntry,
   buildRosterId,
   computeGrade,
+  CurriculumRegion,
   Exam,
   ExamAttempt,
+  getAssessmentTypeLabel,
   RosterStudent,
   roundScore,
   sanitizeId,
@@ -44,6 +47,8 @@ import {
   DEFAULT_CLASSES,
   downloadBroadsheetCsv,
   formatTimestamp,
+  getMergedClassCatalog,
+  groupClassesByCurriculum,
   seedDefaultClasses,
 } from '../utils/schoolData';
 
@@ -92,6 +97,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [bsClassId, setBsClassId] = useState('SS2');
   const [bsSubject, setBsSubject] = useState('Mathematics');
   const [testEdits, setTestEdits] = useState<Record<string, string>>({});
+  const [examEdits, setExamEdits] = useState<Record<string, string>>({});
 
   // Admin Account Update State
   const [currentPassword, setCurrentPassword] = useState('');
@@ -167,11 +173,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [teachers, students]);
 
   const classList = useMemo(
-    () =>
-      availableClasses.length > 0
-        ? availableClasses
-        : DEFAULT_CLASSES.map((c) => ({ ...c, isActive: true, createdBy: profile.uid })),
-    [availableClasses, profile.uid]
+    () => getMergedClassCatalog(availableClasses),
+    [availableClasses]
+  );
+
+  const classGroups = useMemo(
+    () => groupClassesByCurriculum(classList),
+    [classList]
   );
 
   const selectedClassSubjects = useMemo(() => {
@@ -185,10 +193,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       .sort((a, b) => b.totalScore - a.totalScore);
   }, [broadsheets, bsClassId, bsSubject]);
 
-  const handleSeedDefaultClasses = async () => {
+  const handleSeedClassesRegion = async (region: 'all' | CurriculumRegion) => {
     setErrorNotice(null);
-    await seedDefaultClasses(profile.uid);
-    setStatusNotice('Initialized standard classes (JSS1–JSS3, SS1–SS3) and subjects.');
+    const added = await seedDefaultClasses(profile.uid, region);
+    const label =
+      region === 'uk'
+        ? 'UK International (Year 1–12)'
+        : region === 'us_canada'
+          ? 'US & Canada (Grade 1–12)'
+          : region === 'nigeria'
+            ? 'JSS1–SS3'
+            : 'All Local & International (JSS1–SS3, UK Year 1–12, US/Canada Grade 1–12)';
+    setStatusNotice(
+      added > 0
+        ? `Initialized ${added} class(es) for ${label}.`
+        : `${label} classes are already configured.`
+    );
   };
 
   const handleCreateClass = async (e: React.FormEvent) => {
@@ -248,27 +268,49 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const handleSaveAdminTestEdits = async () => {
-    const keys = Object.keys(testEdits);
-    if (keys.length === 0) return;
+    const testKeys = Object.keys(testEdits);
+    const examKeys = Object.keys(examEdits);
+    if (testKeys.length === 0 && examKeys.length === 0) return;
     setErrorNotice(null);
 
     try {
       const batch = writeBatch(db);
       for (const entry of filteredBroadsheets) {
-        if (testEdits[entry.id] === undefined) continue;
-        const val = Math.max(0, Math.min(30, roundScore(Number(testEdits[entry.id]) || 0)));
-        const total = roundScore(entry.examScore + val);
+        const hasTestEdit = testEdits[entry.id] !== undefined;
+        const hasExamEdit = examEdits[entry.id] !== undefined;
+        if (!hasTestEdit && !hasExamEdit) continue;
+
+        const testVal = hasTestEdit
+          ? Math.max(0, Math.min(30, roundScore(Number(testEdits[entry.id]) || 0)))
+          : entry.testScore;
+        const examVal = hasExamEdit
+          ? Math.max(0, Math.min(70, roundScore(Number(examEdits[entry.id]) || 0)))
+          : entry.examScore;
+        const total = roundScore(examVal + testVal);
+
         batch.update(doc(db, 'broadsheets', entry.id), {
-          testScore: val,
+          examScore: examVal,
+          testScore: testVal,
           totalScore: total,
           grade: computeGrade(total),
           updatedBy: profile.uid,
           updatedAt: serverTimestamp(),
         });
+
+        if (hasExamEdit && entry.lastAttemptId) {
+          const attSnap = await getDoc(doc(db, 'attempts', entry.lastAttemptId));
+          if (attSnap.exists()) {
+            batch.update(doc(db, 'attempts', entry.lastAttemptId), {
+              examScore: examVal,
+              updatedBy: profile.uid,
+            });
+          }
+        }
       }
       await batch.commit();
       setTestEdits({});
-      setStatusNotice('Saved master broadsheet test scores.');
+      setExamEdits({});
+      setStatusNotice('Saved master broadsheet exam & test scores.');
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, 'broadsheets');
     }
@@ -569,14 +611,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     Monitor CBT examinations, class rosters, and 70/30 broadsheets across all classes.
                   </p>
                 </div>
-                {availableClasses.length === 0 && (
+                {availableClasses.length < 30 && (
                   <button
                     type="button"
-                    onClick={handleSeedDefaultClasses}
+                    onClick={() => void handleSeedClassesRegion('all')}
                     className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap shrink-0"
                   >
                     <Plus className="w-4 h-4" />
-                    Initialize JSS1–SS3 Classes
+                    Initialize Local & International Classes
                   </button>
                 )}
               </div>
@@ -593,7 +635,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <p className="font-mono text-2xl font-bold text-slate-900 mt-1">{users.length}</p>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-xl p-5">
-                  <p className="text-xs font-medium text-slate-500">CBT Exams</p>
+                  <p className="text-xs font-medium text-slate-500">Scheduled Assessments</p>
                   <p className="font-mono text-2xl font-bold text-blue-700 mt-1">{exams.length}</p>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-xl p-5">
@@ -607,7 +649,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
                 <div className="px-6 py-4 border-b border-slate-200">
                   <h2 className="font-display text-base font-semibold text-slate-900">
-                    Recent CBT Submissions (Auto-Recorded /70)
+                    Recent CBT Submissions (Exams, Monthly & Weekly)
                   </h2>
                 </div>
                 {attempts.length === 0 ? (
@@ -621,9 +663,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <tr>
                           <th className="py-3 px-5">Student</th>
                           <th className="py-3 px-4">Class</th>
-                          <th className="py-3 px-4">Subject</th>
-                          <th className="py-3 px-4 text-right">Correct</th>
-                          <th className="py-3 px-4 text-right">Exam (/70)</th>
+                          <th className="py-3 px-4">Subject & Type</th>
+                          <th className="py-3 px-4 text-right">Points</th>
+                          <th className="py-3 px-4 text-right">Score</th>
                           <th className="py-3 px-5 text-right">Date</th>
                         </tr>
                       </thead>
@@ -636,12 +678,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <td className="py-3 px-4 font-mono text-xs text-slate-700">
                               {att.classId}
                             </td>
-                            <td className="py-3 px-4 text-slate-700">{att.subject}</td>
+                            <td className="py-3 px-4 text-slate-700">
+                              <span>{att.subject}</span>
+                              <span className="text-xs text-slate-400 ml-1.5">
+                                · {getAssessmentTypeLabel(att.assessmentType)}
+                              </span>
+                            </td>
                             <td className="py-3 px-4 text-right font-mono text-slate-600">
                               {att.correctCount}/{att.totalQuestions}
                             </td>
                             <td className="py-3 px-4 text-right font-mono font-semibold text-blue-700">
-                              {att.examScore.toFixed(1)}
+                              {att.examScore.toFixed(1)}/{att.maxMarks || 70}
                             </td>
                             <td className="py-3 px-5 text-right text-xs text-slate-500">
                               {formatTimestamp(att.submittedAt)}
@@ -661,19 +708,56 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
                   <h1 className="font-display text-2xl font-bold text-slate-900">
-                    Academic Classes & Subjects
+                    Academic Classes & Curricula
                   </h1>
                   <p className="text-sm text-slate-600 mt-1">
-                    Configure classes and subject offerings used across CBT exams and broadsheets.
+                    Configure Nigeria (JSS1–SS3), UK &amp; GCSE (Year 1–13), Scotland SQA (S3–S6 NAT5/Higher), US/Canada (Grade 1–12), and Mock Exam tracks.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleSeedDefaultClasses}
-                  className="px-4 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg whitespace-nowrap shrink-0"
-                >
-                  Seed Standard JSS1–SS3 Classes
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleSeedClassesRegion('nigeria')}
+                    className="px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    Seed JSS1–SS3
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSeedClassesRegion('uk')}
+                    className="px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    Seed UK &amp; GCSE
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSeedClassesRegion('scotland')}
+                    className="px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    Seed Scotland NAT5
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSeedClassesRegion('us_canada')}
+                    className="px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    Seed US/Canada
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSeedClassesRegion('mock_exams')}
+                    className="px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    Seed Mock Tracks
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSeedClassesRegion('all')}
+                    className="px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    Seed All ({DEFAULT_CLASSES.length})
+                  </button>
+                </div>
               </div>
 
               <form
@@ -846,10 +930,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       onChange={(e) => setRosterClassId(e.target.value)}
                       className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                     >
-                      {classList.map((c) => (
-                        <option key={c.code} value={c.code}>
-                          {c.code}
-                        </option>
+                      {classGroups.map((group) => (
+                        <optgroup key={group.id} label={group.label}>
+                          {group.classes.map((c) => (
+                            <option key={c.code} value={c.code}>
+                              {c.code} — {c.name}
+                            </option>
+                          ))}
+                        </optgroup>
                       ))}
                     </select>
                   </div>
@@ -907,7 +995,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={Object.keys(testEdits).length === 0}
+                    disabled={Object.keys(testEdits).length === 0 && Object.keys(examEdits).length === 0}
                     onClick={handleSaveAdminTestEdits}
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
                   >
@@ -928,13 +1016,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       const cls = classList.find((c) => c.code === code);
                       if (cls?.subjects[0]) setBsSubject(cls.subjects[0]);
                       setTestEdits({});
+                      setExamEdits({});
                     }}
                     className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                   >
-                    {classList.map((c) => (
-                      <option key={c.code} value={c.code}>
-                        {c.code} — {c.name}
-                      </option>
+                    {classGroups.map((group) => (
+                      <optgroup key={group.id} label={group.label}>
+                        {group.classes.map((c) => (
+                          <option key={c.code} value={c.code}>
+                            {c.code} — {c.name}
+                          </option>
+                        ))}
+                      </optgroup>
                     ))}
                   </select>
                 </div>
@@ -945,6 +1038,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     onChange={(e) => {
                       setBsSubject(e.target.value);
                       setTestEdits({});
+                      setExamEdits({});
                     }}
                     className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                   >
@@ -995,6 +1089,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             testEdits[row.id] !== undefined
                               ? testEdits[row.id]
                               : String(row.testScore);
+                          const examVal =
+                            examEdits[row.id] !== undefined
+                              ? examEdits[row.id]
+                              : String(row.examScore);
                           const numTest =
                             testEdits[row.id] !== undefined
                               ? Math.max(
@@ -1002,7 +1100,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   Math.min(30, roundScore(Number(testEdits[row.id]) || 0))
                                 )
                               : row.testScore;
-                          const total = roundScore(row.examScore + numTest);
+                          const numExam =
+                            examEdits[row.id] !== undefined
+                              ? Math.max(
+                                  0,
+                                  Math.min(70, roundScore(Number(examEdits[row.id]) || 0))
+                                )
+                              : row.examScore;
+                          const total = roundScore(numExam + numTest);
                           return (
                             <tr key={row.id}>
                               <td className="py-3 px-4 font-mono text-xs text-slate-500">
@@ -1024,14 +1129,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                       [row.id]: e.target.value,
                                     }))
                                   }
+                                  aria-label={`Test score out of 30 for ${row.studentName}`}
                                   className="no-print w-20 px-2.5 py-1 text-right font-mono text-sm border border-slate-300 rounded-md"
                                 />
                                 <span className="hidden print-only font-mono">
                                   {row.testScore.toFixed(1)}
                                 </span>
                               </td>
-                              <td className="py-3 px-4 text-right font-mono text-slate-700">
-                                {row.examScore.toFixed(1)}
+                              <td className="py-3 px-4 text-right">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={70}
+                                  step={0.5}
+                                  value={examVal}
+                                  onChange={(e) =>
+                                    setExamEdits((prev) => ({
+                                      ...prev,
+                                      [row.id]: e.target.value,
+                                    }))
+                                  }
+                                  aria-label={`Exam score out of 70 for ${row.studentName}`}
+                                  className="no-print w-20 px-2.5 py-1 text-right font-mono text-sm border border-slate-300 rounded-md"
+                                />
+                                <span className="hidden print-only font-mono">
+                                  {row.examScore.toFixed(1)}
+                                </span>
                               </td>
                               <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
                                 {total.toFixed(1)}
