@@ -64,8 +64,9 @@ import {
   sanitizeId,
   UserProfile,
 } from '../types';
+import mammoth from 'mammoth';
 import { ApiTokenGetter, apiFetchWithAuth, readApiJson } from '../utils/apiClient';
-import { tryClientStructuredParse } from '../utils/structuredQuestionParser';
+import { parseQuestionsClientSide } from '../utils/structuredQuestionParser';
 import {
   downloadBroadsheetCsv,
   ensureClassDocumentExists,
@@ -265,6 +266,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     };
   }, [profile.uid, profile.role]);
 
+  useEffect(() => {
+    if (activeTab === 'converter') {
+      void fetch('/api/health', { method: 'GET', cache: 'no-store' }).catch(() => undefined);
+    }
+  }, [activeTab]);
+
   const activeLiveSessionsCount = useMemo(
     () => examSessions.filter((s) => s.status === 'in_progress').length,
     [examSessions]
@@ -454,16 +461,24 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       if (!response.ok || !data.questions) {
         if (source.text.trim() && !source.fileBase64) {
-          const clientParsed = tryClientStructuredParse(
+          const clientParsed = parseQuestionsClientSide(
             source.text,
             source.fileName,
             questionMode
           );
-          if (clientParsed && clientParsed.length > 0) {
-            setDraftQuestions(clientParsed);
+          if (clientParsed && clientParsed.questions.length > 0) {
+            let passageNotice = '';
+            if (clientParsed.comprehensionPassage && !comprehensionPassage.trim()) {
+              setComprehensionPassage(clientParsed.comprehensionPassage);
+              if (clientParsed.passageTitle && !passageTitle.trim()) {
+                setPassageTitle(clientParsed.passageTitle);
+              }
+              passageNotice = ' A comprehension passage was also loaded into the Passage box.';
+            }
+            setDraftQuestions(clientParsed.questions);
             setConvertError(null);
             setConvertNotice(
-              `Converted ${clientParsed.length} structured question(s) into CBT format. Review below and click Publish or Save as Draft.`
+              `Converted ${clientParsed.questions.length} question(s) into CBT format.${passageNotice} Review below and click Publish or Save as Draft.`
             );
             return;
           }
@@ -489,16 +504,24 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       );
     } catch (err) {
       if (source.text.trim() && !source.fileBase64) {
-        const clientParsed = tryClientStructuredParse(
+        const clientParsed = parseQuestionsClientSide(
           source.text,
           source.fileName,
           questionMode
         );
-        if (clientParsed && clientParsed.length > 0) {
-          setDraftQuestions(clientParsed);
+        if (clientParsed && clientParsed.questions.length > 0) {
+          let passageNotice = '';
+          if (clientParsed.comprehensionPassage && !comprehensionPassage.trim()) {
+            setComprehensionPassage(clientParsed.comprehensionPassage);
+            if (clientParsed.passageTitle && !passageTitle.trim()) {
+              setPassageTitle(clientParsed.passageTitle);
+            }
+            passageNotice = ' A comprehension passage was also loaded into the Passage box.';
+          }
+          setDraftQuestions(clientParsed.questions);
           setConvertError(null);
           setConvertNotice(
-            `Converted ${clientParsed.length} structured question(s) into CBT format. Review below and click Publish or Save as Draft.`
+            `Converted ${clientParsed.questions.length} question(s) into CBT format.${passageNotice} Review below and click Publish or Save as Draft.`
           );
           return;
         }
@@ -643,18 +666,36 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       }
       try {
         setConvertNotice(`Reading Word document "${file.name}"...`);
-        const base64 = await readFileAsBase64(file, 'Word document');
+        const arrayBuffer = await file.arrayBuffer();
+        const extracted = await mammoth.extractRawText({ arrayBuffer });
+        const docxText = (extracted.value || '').trim();
+        if (!docxText) {
+          // If the .docx contains scanned images rather than selectable text, send binary to server vision
+          const base64 = await readFileAsBase64(file, 'Word document');
+          if (!examTitle.trim()) {
+            const suggested = formatDefaultTitleFromFilename(file.name);
+            if (suggested) setExamTitle(suggested);
+          }
+          setRawQuestionText('');
+          setUploadedFile({ name: file.name, mimeType: DOCX_MIME_TYPE, base64 });
+          await runQuestionConversion({
+            text: '',
+            fileBase64: base64,
+            mimeType: DOCX_MIME_TYPE,
+            fileName: file.name,
+          });
+          return;
+        }
         if (!examTitle.trim()) {
           const suggested = formatDefaultTitleFromFilename(file.name);
           if (suggested) setExamTitle(suggested);
         }
-        setRawQuestionText('');
-        setUploadedFile({ name: file.name, mimeType: DOCX_MIME_TYPE, base64 });
+        setRawQuestionText(docxText);
+        setUploadedFile({ name: file.name, mimeType: 'text/plain' });
         await runQuestionConversion({
-          text: '',
-          fileBase64: base64,
-          mimeType: DOCX_MIME_TYPE,
+          text: docxText,
           fileName: file.name,
+          mimeType: 'text/plain',
         });
       } catch (err) {
         setConvertNotice(null);
@@ -722,6 +763,39 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       ext.endsWith('.webp') ||
       ext.endsWith('.heic') ||
       ext.endsWith('.heif');
+
+    if (isDocx) {
+      if (file.size > 12 * 1024 * 1024) {
+        const msg = 'Uploaded passage file must be under 12 MB.';
+        if (target === 'builder') setConvertError(msg);
+        else setModalMetaError(msg);
+        return;
+      }
+      if (target === 'builder') setExtractingPassage(true);
+      else setModalExtractingPassage(true);
+      try {
+        const arrayBuffer = await file.arrayBuffer();
+        const extracted = await mammoth.extractRawText({ arrayBuffer });
+        const docxPassage = (extracted.value || '').trim().slice(0, 30000);
+        if (docxPassage) {
+          if (target === 'builder') {
+            setComprehensionPassage(docxPassage);
+            setPassageFileName(file.name);
+            setConvertNotice(
+              `Extracted readable comprehension passage from ${file.name} (${docxPassage.length} characters). Students will see this passage while answering.`
+            );
+          } else {
+            setModalPassageText(docxPassage);
+          }
+          return;
+        }
+      } catch {
+        // Fall through to server-side passage extraction if needed
+      } finally {
+        if (target === 'builder') setExtractingPassage(false);
+        else setModalExtractingPassage(false);
+      }
+    }
 
     if (isPdf || isDocx || isImage) {
       if (file.size > 12 * 1024 * 1024) {

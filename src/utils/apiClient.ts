@@ -30,26 +30,91 @@ export function isSessionTokenExpiringSoon(
   }
 }
 
-function isTransientUpstreamResponse(res: Response): boolean {
+export function isTransientUpstreamResponse(res: Response): boolean {
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
   if (res.status === 502 || res.status === 503 || res.status === 504 || res.status === 429) {
     return true;
   }
-  // Proxy cold-starts or dev server restarts occasionally emit an HTML 404 before routing to Express
+  // Proxy cold-starts, container wake-ups, or static fallbacks emit non-JSON 404 before Express is ready
   if (res.status === 404 && !contentType.includes('application/json')) {
     return true;
   }
   return false;
 }
 
+function isRetryableNetworkError(err: unknown): boolean {
+  if (err instanceof DOMException && err.name === 'AbortError') {
+    return false;
+  }
+  if (err instanceof TypeError) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message.toLowerCase() : '';
+  return (
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('load failed') ||
+    msg.includes('network request failed') ||
+    msg.includes('err_connection')
+  );
+}
+
+export type BackendHealthState = 'ready' | 'no_backend' | 'unreachable';
+
+export async function waitForApiBackend(maxWaitMs = 12_000): Promise<BackendHealthState> {
+  const deadline = Date.now() + maxWaitMs;
+  const delays = [350, 700, 1100, 1500, 2000, 2500];
+  let nonJson404Count = 0;
+  let attempt = 0;
+
+  while (Date.now() < deadline) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 5_000);
+    try {
+      const res = await fetch('/api/health', {
+        method: 'GET',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.ok && contentType.includes('application/json')) {
+        const body = (await res.json().catch(() => null)) as { status?: string } | null;
+        if (body?.status === 'ok') {
+          return 'ready';
+        }
+      }
+      if (res.status === 404 && !contentType.includes('application/json')) {
+        nonJson404Count++;
+        if (nonJson404Count >= 3 && attempt >= 2) {
+          return 'no_backend';
+        }
+      } else {
+        nonJson404Count = 0;
+      }
+    } catch {
+      nonJson404Count = 0;
+    } finally {
+      window.clearTimeout(timer);
+    }
+
+    const waitMs = delays[Math.min(attempt, delays.length - 1)];
+    attempt++;
+    if (Date.now() + waitMs >= deadline) break;
+    await new Promise((r) => setTimeout(r, waitMs));
+  }
+
+  return nonJson404Count >= 2 ? 'no_backend' : 'unreachable';
+}
+
 export async function fetchNameSessionTokenResult(identity: {
   uid: string;
   displayName: string;
   role: 'student' | 'teacher';
-}): Promise<{ token: string | null; error?: string }> {
+}): Promise<{ token: string | null; error?: string; backendState?: BackendHealthState }> {
   let lastError = 'Unable to reach the session verification server.';
+  let lastBackendState: BackendHealthState | undefined;
 
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  for (let attempt = 1; attempt <= 4; attempt++) {
     try {
       const controller = new AbortController();
       const timer = window.setTimeout(() => controller.abort(), 15_000);
@@ -64,22 +129,36 @@ export async function fetchNameSessionTokenResult(identity: {
           }),
           signal: controller.signal,
         });
-        const retryable = isTransientUpstreamResponse(res) || res.status >= 500;
+        const transient = isTransientUpstreamResponse(res);
+        const retryable = transient || res.status >= 500;
         const data = await readApiJson<{ token?: string }>(res);
         if (!res.ok) {
           lastError = data.error || `Session endpoint returned status ${res.status}.`;
-          if (attempt < 3 && retryable) {
-            await new Promise((r) => setTimeout(r, attempt === 1 ? 400 : 1000));
+          if (attempt < 4 && retryable) {
+            if (transient) {
+              const health = await waitForApiBackend(8_000);
+              lastBackendState = health;
+              if (health === 'no_backend') {
+                return {
+                  token: null,
+                  backendState: 'no_backend',
+                  error:
+                    'Backend API server is not running on this URL (HTTP 404). Refresh or use the live server preview for AI features.',
+                };
+              }
+            } else {
+              await new Promise((r) => setTimeout(r, 400 * attempt));
+            }
             continue;
           }
-          return { token: null, error: lastError };
+          return { token: null, error: lastError, backendState: lastBackendState };
         }
         if (typeof data.token === 'string' && data.token.length > 0) {
-          return { token: data.token };
+          return { token: data.token, backendState: 'ready' };
         }
         lastError = data.error || 'Server did not return a session token.';
-        if (attempt < 3) {
-          await new Promise((r) => setTimeout(r, attempt === 1 ? 400 : 1000));
+        if (attempt < 4) {
+          await new Promise((r) => setTimeout(r, 400 * attempt));
           continue;
         }
         return { token: null, error: lastError };
@@ -93,14 +172,14 @@ export async function fetchNameSessionTokenResult(identity: {
           : err instanceof Error
             ? err.message
             : 'Network error while verifying session.';
-      if (attempt < 3) {
-        await new Promise((r) => setTimeout(r, attempt === 1 ? 400 : 1000));
+      if (attempt < 4) {
+        await waitForApiBackend(6_000).catch(() => undefined);
         continue;
       }
       return { token: null, error: lastError };
     }
   }
-  return { token: null, error: lastError };
+  return { token: null, error: lastError, backendState: lastBackendState };
 }
 
 export async function fetchNameSessionToken(identity: {
@@ -151,34 +230,40 @@ export async function apiFetchWithAuth(
     return fetchWithTimeout(url, { ...init, headers }, timeoutMs);
   };
 
-  let res = await doRequest(activeToken);
-  if (res.status === 401) {
-    const refreshed = await getApiToken(true);
-    if (refreshed) {
-      activeToken = refreshed;
-      res = await doRequest(refreshed);
-    }
-  }
+  let res: Response | null = null;
+  let lastErr: unknown = null;
 
-  for (let retry = 1; retry <= 2 && isTransientUpstreamResponse(res); retry++) {
-    await new Promise((r) => setTimeout(r, retry === 1 ? 500 : 1200));
+  for (let attempt = 1; attempt <= 4; attempt++) {
     try {
-      await fetch('/api/health', { method: 'GET' }).catch(() => undefined);
-    } catch {
-      // Ignore preflight health ping failure
-    }
-    res = await doRequest(activeToken);
-    if (res.status === 401) {
-      const refreshed = await getApiToken(true);
-      if (refreshed) {
-        activeToken = refreshed;
-        res = await doRequest(refreshed);
+      res = await doRequest(activeToken);
+      if (res.status === 401) {
+        const refreshed = await getApiToken(true);
+        if (refreshed) {
+          activeToken = refreshed;
+          res = await doRequest(refreshed);
+        }
+        return res;
       }
-      break;
+
+      if (!isTransientUpstreamResponse(res) || attempt === 4) {
+        return res;
+      }
+
+      const health = await waitForApiBackend(10_000);
+      if (health === 'no_backend') {
+        return res;
+      }
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableNetworkError(err) || attempt === 4) {
+        throw err;
+      }
+      await waitForApiBackend(8_000).catch(() => undefined);
     }
   }
 
-  return res;
+  if (res) return res;
+  throw lastErr instanceof Error ? lastErr : new Error('Request failed while contacting server.');
 }
 
 export async function readApiJson<T>(res: Response): Promise<T & { error?: string }> {
@@ -188,7 +273,7 @@ export async function readApiJson<T>(res: Response): Promise<T & { error?: strin
       return {
         error:
           res.status === 404
-            ? 'Upload service is temporarily unreachable (HTTP 404). Wait a moment or refresh the page, then click Retry Conversion.'
+            ? 'Upload service endpoint returned HTTP 404. Wait a moment or refresh the page, then click Retry Conversion.'
             : `Server returned status ${res.status}. Please try again.`,
       } as T & { error?: string };
     }
@@ -201,7 +286,7 @@ export async function readApiJson<T>(res: Response): Promise<T & { error?: strin
       error: res.ok
         ? 'Unexpected response format from server.'
         : res.status === 404
-          ? 'Upload service returned HTTP 404 (server warming up or restarting). Please click Retry Conversion or refresh the page.'
+          ? 'Upload service returned HTTP 404 (the server may be restarting or this preview URL is static-only). Refresh the page or click Retry Conversion; for Word/TXT/CSV/JSON or pasted questions, paste directly below.'
           : `Server returned status ${res.status}. Please try again.`,
     } as T & { error?: string };
   }
