@@ -389,3 +389,29 @@ export function buildRosterId(classId: string, admissionNo: string): string {
 export function buildExamSessionId(examId: string, studentUid: string): string {
   return sanitizeId(`sess_${examId}_${studentUid}`);
 }
+
+export type AttendanceStatus = 'PR' | 'AB' | 'RE' | 'LE';
+
+export interface AttendanceRecord {
+  id: string;
+  date: string; // YYYY-MM-DD
+  classId: string;
+  subject: string;
+  studentKey: string;
+  studentUid: string;
+  studentName: string;
+  status: AttendanceStatus;
+  topicTaught: string;
+  notes: string;
+  autoMarked: boolean;
+  autoSource: string;
+  markedBy: string;
+  markedByName: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export function buildAttendanceId(date: string, classId: string, studentKey: string): string {
+  return sanitizeId(`attd_${date}_${classId}_${studentKey}`);
+}
+

@@ -14,6 +14,7 @@
    - Teachers updating `testScore` can never alter `examScore` or `examRecordedAuto`.
 6. **Temporal Integrity**: All `createdAt`, `startedAt`, and `updatedAt` timestamps must match `request.time`.
 7. **Live Exam Session Integrity (`examSessions/{sessionId}`)**: Students can only create `'in_progress'` sessions for `'published'` exams and sync their own progress (`answers`, `answeredCount`, `currentQuestionIndex`, `flaggedCount`) while `status == 'in_progress'`; they can never forge `closedBy` or `endsAtMs` or reopen a `'closed_by_teacher'` session. Only the owning teacher (or Admin) can transition a session to `'closed_by_teacher'`, extend `endsAtMs`, or reopen a `'closed_by_teacher'` session.
+8. **Attendance & Daily Topic Integrity (`attendance/{recordId}`)**: Attendance status must be one of `['PR', 'AB', 'RE', 'LE']` with a valid `YYYY-MM-DD` date. Students can only self-auto-mark `'PR'` (`autoMarked: true`) and cannot alter teacher-set `'AB'`, `'RE'`, or `'LE'` statuses; only teachers or admins can mark `'AB'`/`'RE'`/`'LE'` or edit manual records.
 
 ## 2. The "Dirty Dozen" Adversarial Payloads
 
@@ -30,3 +31,5 @@
 11. **Path ID Poisoning**: Attacker writes to `/exams/../../../evil` or 500-char ID. -> **DENIED** (`isValidId`).
 12. **PII Scraping List Query**: Student executes `list` on `/users` or `/broadsheets` without `studentUid == auth.uid`. -> **DENIED**.
 13. **Session Self-Reopen / Time Tampering**: Student updates `/examSessions/sess_1` changing `status` from `'closed_by_teacher'` to `'in_progress'` or extending `endsAtMs`. -> **DENIED**.
+14. **Attendance Status Override by Student**: Student updates `/attendance/attd_1` changing teacher-marked `'AB'` to `'PR'` or setting `'RE'`. -> **DENIED**.
+

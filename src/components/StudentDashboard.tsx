@@ -15,6 +15,7 @@ import {
 import {
   AlertCircle,
   BookOpen,
+  CalendarCheck2,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -33,6 +34,7 @@ import {
 import { db } from '../firebase';
 import {
   AssessmentType,
+  AttendanceRecord,
   BroadsheetEntry,
   buildBroadsheetId,
   buildExamSessionId,
@@ -52,6 +54,7 @@ import {
   UserProfile,
 } from '../types';
 import { ApiTokenGetter, apiFetchWithAuth, readApiJson } from '../utils/apiClient';
+import { ATTENDANCE_STATUS_META, autoMarkStudentAttendance } from '../utils/attendance';
 import { formatDuration, formatTimestamp } from '../utils/schoolData';
 import { PrintableResultSlip } from './PrintableResultSlip';
 import { StudentGradeTrendChart } from './StudentGradeTrendChart';
@@ -64,7 +67,7 @@ interface StudentDashboardProps {
   onSwitchToAdmin?: () => void;
 }
 
-type StudentTab = 'exams' | 'results' | 'trends' | 'whiteboard' | 'profile';
+type StudentTab = 'exams' | 'results' | 'trends' | 'attendance' | 'whiteboard' | 'profile';
 
 export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   profile,
@@ -79,6 +82,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [attempts, setAttempts] = useState<ExamAttempt[]>([]);
   const [sessions, setSessions] = useState<ExamSession[]>([]);
   const [broadsheets, setBroadsheets] = useState<BroadsheetEntry[]>([]);
+  const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>([]);
   const [loading, setLoading] = useState(true);
 
   // Active CBT Runner State
@@ -222,12 +226,26 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       }
     );
 
+    const unsubAttendance = onSnapshot(
+      query(collection(db, 'attendance'), where('studentUid', '==', profile.uid)),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<AttendanceRecord, 'id'>) }))
+          .sort((a, b) => b.date.localeCompare(a.date));
+        setAttendanceRecords(list);
+      },
+      () => {
+        // Non-blocking attendance sync
+      }
+    );
+
     return () => {
       unsubExams();
       unsubAttempts();
       unsubSessions();
       unsubBroadsheetUid();
       unsubBroadsheetName();
+      unsubAttendance();
     };
   }, [profile.uid, profile.displayName]);
 
@@ -556,6 +574,15 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       }
 
       await batch.commit();
+
+      void autoMarkStudentAttendance({
+        studentUid: profile.uid,
+        studentName: profile.displayName,
+        classId: exam.classId || profile.classId || 'SS2',
+        subject: exam.subject,
+        topicTaught: `${exam.subject}: ${exam.title}`,
+        autoSource: 'cbt_exam',
+      });
 
       sessionActiveRef.current = false;
       const completedAttempt: ExamAttempt = {
@@ -909,6 +936,15 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       setShowExamWhiteboard(false);
       setWhiteboardPages({});
       setShowSubmitModal(false);
+
+      void autoMarkStudentAttendance({
+        studentUid: profile.uid,
+        studentName: profile.displayName,
+        classId: exam.classId || profile.classId || 'SS2',
+        subject: exam.subject,
+        topicTaught: `${exam.subject}: ${exam.title}`,
+        autoSource: 'cbt_exam',
+      });
     } catch (err) {
       console.error('Failed to start or resume exam session:', err);
       setExamError(
@@ -1507,6 +1543,22 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             <button
               type="button"
               onClick={() => {
+                setActiveTab('attendance');
+                setSelectedAttempt(null);
+              }}
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'attendance'
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <CalendarCheck2 className="w-4 h-4 shrink-0" />
+              <span>Attendance &amp; Topics</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
                 setActiveTab('whiteboard');
                 setSelectedAttempt(null);
               }}
@@ -1600,6 +1652,16 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-slate-100 text-slate-800 whitespace-nowrap shrink-0"
             >
               Trends
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('attendance');
+                setSelectedAttempt(null);
+              }}
+              className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-slate-100 text-slate-800 whitespace-nowrap shrink-0"
+            >
+              Attendance
             </button>
             <button
               type="button"
@@ -1976,6 +2038,74 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 onOpenAttemptSlip={handleOpenResultSlip}
                 onNavigateToExams={() => setActiveTab('exams')}
               />
+            </div>
+          ) : activeTab === 'attendance' ? (
+            <div className="space-y-6">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-slate-900">
+                  My Daily Attendance &amp; Topics Taught
+                </h1>
+                <p className="text-sm text-slate-600 mt-1">
+                  Your attendance check-ins (PR Present, AB Absent, RE Rescheduled, LE Left) and daily lesson topics recorded by your teachers.
+                </p>
+              </div>
+
+              {attendanceRecords.length === 0 ? (
+                <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
+                  <CalendarCheck2 className="w-8 h-8 text-slate-400 mx-auto mb-3" />
+                  <h2 className="font-display text-base font-semibold text-slate-900">
+                    No Attendance Records Logged Yet
+                  </h2>
+                  <p className="text-sm text-slate-500 mt-1">
+                    Attendance marks automatically when you enter the portal or take CBT assessments, and updates with your teacher&apos;s daily topic.
+                  </p>
+                </div>
+              ) : (
+                <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm text-left">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                        <tr>
+                          <th className="py-3.5 px-5">Date</th>
+                          <th className="py-3.5 px-4">Class &amp; Subject</th>
+                          <th className="py-3.5 px-4">Status</th>
+                          <th className="py-3.5 px-4">Daily Topic Taught</th>
+                          <th className="py-3.5 px-5">Notes</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {attendanceRecords.map((rec) => {
+                          const meta = ATTENDANCE_STATUS_META[rec.status] || ATTENDANCE_STATUS_META.PR;
+                          return (
+                            <tr key={rec.id} className="hover:bg-slate-50/70">
+                              <td className="py-3.5 px-5 font-mono text-xs text-slate-900 whitespace-nowrap">
+                                {rec.date}
+                              </td>
+                              <td className="py-3.5 px-4">
+                                <p className="font-medium text-slate-900">{rec.classId}</p>
+                                <p className="text-xs text-slate-500">{rec.subject || 'General'}</p>
+                              </td>
+                              <td className="py-3.5 px-4">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 text-xs font-mono font-bold rounded border ${meta.badgeClass}`}
+                                >
+                                  {meta.shortLabel}
+                                </span>
+                              </td>
+                              <td className="py-3.5 px-4 text-slate-800">
+                                {rec.topicTaught || '—'}
+                              </td>
+                              <td className="py-3.5 px-5 text-xs text-slate-500">
+                                {rec.notes || (rec.autoMarked ? 'Auto-marked' : 'Teacher recorded')}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
           ) : activeTab === 'whiteboard' ? (
             <div className="space-y-6">

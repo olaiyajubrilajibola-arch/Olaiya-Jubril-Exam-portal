@@ -27,6 +27,7 @@ import {
   UserRole,
 } from '../types';
 import { fetchNameSessionToken, fetchWithTimeout, readApiJson } from '../utils/apiClient';
+import { autoMarkStudentAttendance } from '../utils/attendance';
 import { getMergedClassCatalog, groupClassesByCurriculum, seedDefaultClasses } from '../utils/schoolData';
 
 interface LoginPortalProps {
@@ -213,6 +214,15 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
       } catch {
         // Non-blocking: student can still enter portal and take exams
       }
+
+      await autoMarkStudentAttendance({
+        studentUid: profileData.uid,
+        studentName: profileData.displayName,
+        classId: selectedClass,
+        subject: 'General',
+        topicTaught: 'Portal Check-in',
+        autoSource: 'student_login',
+      });
 
       const token = await fetchNameSessionToken({
         uid: profileData.uid,

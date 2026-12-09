@@ -715,6 +715,85 @@
         }
       },
       "required": ["classId", "subject", "term", "studentKey", "studentUid", "studentName", "admissionNo", "teacherId", "examId", "lastAttemptId", "examScore", "testScore", "totalScore", "grade", "examRecordedAuto", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Daily per-student attendance status (PR/AB/RE/LE) and topic taught record.",
+      "type": "object",
+      "properties": {
+        "date": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "classId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "subject": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "studentKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "studentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PR", "AB", "RE", "LE"],
+          "description": "PR = Present, AB = Absent, RE = Rescheduled, LE = Left."
+        },
+        "topicTaught": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Daily topic taught to this student."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "autoMarked": {
+          "type": "boolean"
+        },
+        "autoSource": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "markedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "markedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["date", "classId", "subject", "studentKey", "studentUid", "studentName", "status", "topicTaught", "notes", "autoMarked", "autoSource", "markedBy", "markedByName", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -761,6 +840,10 @@
     "/broadsheets/{entryId}": {
       "schema": { "$ref": "#/entities/BroadsheetEntry" },
       "description": "Class broadsheet records (70 Exam + 30 Test = 100 Total)."
+    },
+    "/attendance/{recordId}": {
+      "schema": { "$ref": "#/entities/AttendanceRecord" },
+      "description": "Daily per-student attendance registers (PR, AB, RE, LE) and daily topic taught."
     }
   }
 }

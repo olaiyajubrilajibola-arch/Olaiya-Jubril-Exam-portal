@@ -30,6 +30,18 @@ export function isSessionTokenExpiringSoon(
   }
 }
 
+function isTransientUpstreamResponse(res: Response): boolean {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (res.status === 502 || res.status === 503 || res.status === 504 || res.status === 429) {
+    return true;
+  }
+  // Proxy cold-starts or dev server restarts occasionally emit an HTML 404 before routing to Express
+  if (res.status === 404 && !contentType.includes('application/json')) {
+    return true;
+  }
+  return false;
+}
+
 export async function fetchNameSessionTokenResult(identity: {
   uid: string;
   displayName: string;
@@ -52,11 +64,12 @@ export async function fetchNameSessionTokenResult(identity: {
           }),
           signal: controller.signal,
         });
+        const retryable = isTransientUpstreamResponse(res) || res.status >= 500;
         const data = await readApiJson<{ token?: string }>(res);
         if (!res.ok) {
           lastError = data.error || `Session endpoint returned status ${res.status}.`;
-          if (attempt < 3 && (res.status >= 500 || res.status === 429)) {
-            await new Promise((r) => setTimeout(r, attempt === 1 ? 350 : 900));
+          if (attempt < 3 && retryable) {
+            await new Promise((r) => setTimeout(r, attempt === 1 ? 400 : 1000));
             continue;
           }
           return { token: null, error: lastError };
@@ -66,7 +79,7 @@ export async function fetchNameSessionTokenResult(identity: {
         }
         lastError = data.error || 'Server did not return a session token.';
         if (attempt < 3) {
-          await new Promise((r) => setTimeout(r, attempt === 1 ? 350 : 900));
+          await new Promise((r) => setTimeout(r, attempt === 1 ? 400 : 1000));
           continue;
         }
         return { token: null, error: lastError };
@@ -81,7 +94,7 @@ export async function fetchNameSessionTokenResult(identity: {
             ? err.message
             : 'Network error while verifying session.';
       if (attempt < 3) {
-        await new Promise((r) => setTimeout(r, attempt === 1 ? 350 : 900));
+        await new Promise((r) => setTimeout(r, attempt === 1 ? 400 : 1000));
         continue;
       }
       return { token: null, error: lastError };
@@ -127,8 +140,8 @@ export async function apiFetchWithAuth(
   getApiToken: ApiTokenGetter,
   timeoutMs = 125_000
 ): Promise<Response> {
-  const token = await getApiToken(false);
-  if (!token) {
+  let activeToken = await getApiToken(false);
+  if (!activeToken) {
     throw new Error('Your portal session is not active. Please sign in again to continue.');
   }
 
@@ -138,26 +151,58 @@ export async function apiFetchWithAuth(
     return fetchWithTimeout(url, { ...init, headers }, timeoutMs);
   };
 
-  let res = await doRequest(token);
+  let res = await doRequest(activeToken);
   if (res.status === 401) {
     const refreshed = await getApiToken(true);
     if (refreshed) {
+      activeToken = refreshed;
       res = await doRequest(refreshed);
     }
   }
+
+  for (let retry = 1; retry <= 2 && isTransientUpstreamResponse(res); retry++) {
+    await new Promise((r) => setTimeout(r, retry === 1 ? 500 : 1200));
+    try {
+      await fetch('/api/health', { method: 'GET' }).catch(() => undefined);
+    } catch {
+      // Ignore preflight health ping failure
+    }
+    res = await doRequest(activeToken);
+    if (res.status === 401) {
+      const refreshed = await getApiToken(true);
+      if (refreshed) {
+        activeToken = refreshed;
+        res = await doRequest(refreshed);
+      }
+      break;
+    }
+  }
+
   return res;
 }
 
 export async function readApiJson<T>(res: Response): Promise<T & { error?: string }> {
   const rawText = await res.text();
-  if (!rawText) return {} as T & { error?: string };
+  if (!rawText) {
+    if (!res.ok) {
+      return {
+        error:
+          res.status === 404
+            ? 'Upload service is temporarily unreachable (HTTP 404). Wait a moment or refresh the page, then click Retry Conversion.'
+            : `Server returned status ${res.status}. Please try again.`,
+      } as T & { error?: string };
+    }
+    return {} as T & { error?: string };
+  }
   try {
     return JSON.parse(rawText) as T & { error?: string };
   } catch {
     return {
       error: res.ok
         ? 'Unexpected response format from server.'
-        : `Server returned status ${res.status}. Please try again.`,
+        : res.status === 404
+          ? 'Upload service returned HTTP 404 (server warming up or restarting). Please click Retry Conversion or refresh the page.'
+          : `Server returned status ${res.status}. Please try again.`,
     } as T & { error?: string };
   }
 }

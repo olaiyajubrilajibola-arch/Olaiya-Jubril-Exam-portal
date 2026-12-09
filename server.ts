@@ -1703,8 +1703,10 @@ async function startServer() {
     let gradedByAi = false;
     let overallFeedback = '';
 
-    const quantizeCorrelationPoints = (raw: number): number => {
-      if (raw >= 0.875) return 1;
+    const quantizeCorrelationPoints = (raw: number, verdict?: string, sincerity?: string): number => {
+      if (sincerity === 'insincere') return 0;
+      if (sincerity === 'sincere' && (verdict === 'correct' || raw >= 0.75)) return 1;
+      if (raw >= 0.85) return 1;
       if (raw >= 0.625) return 0.75;
       if (raw >= 0.375) return 0.5;
       if (raw >= 0.15) return 0.25;
@@ -1730,26 +1732,27 @@ async function startServer() {
                 text:
                   `Subject: ${subject}${classId ? ` | Class: ${classId}` : ''} | Student: ${studentName}\n` +
                   `${passageBlock}` +
-                  `Evaluate each student response below by measuring its semantic correlation and conceptual accuracy against the question prompt, markingScheme (when provided), expectedAnswers, and passage (if provided).\n\n` +
-                  `BALANCED GRADING POLICY (CRITICAL):\n` +
-                  `- NOT TOO HARSH: Recognize meaning, synonyms, alternative valid phrasing, units, minor spelling/grammar mistakes, or student-friendly wording that still accurately expresses the concepts in the marking scheme.\n` +
-                  `- NOT TOO LENIENT: Do NOT give full credit to vague guesses, mere restatements of the question prompt, off-topic remarks, or statements that contradict core principles in the marking scheme.\n` +
-                  `- CORRELATION SCALE: Award 1.0 ("correct") if all core marking-scheme concepts correlate accurately; 0.75 ("partial") if most core ideas correlate with minor omission; 0.5 ("partial") if about half of the key marking-scheme ideas correlate; 0.25 ("partial") if only a small valid clue correlates; 0.0 ("incorrect") if factually wrong, irrelevant, or contradictory.\n` +
-                  `- Explain briefly in feedback which marking-scheme points correlated and what was missing.\n\n` +
+                  `Evaluate each student response below by first sensing SINCERITY and measuring whether it meaningfully relates to or answers the question asked (also referencing markingScheme, expectedAnswers, and passage if provided).\n\n` +
+                  `SINCERITY & RELEVANCE GRADING POLICY (CRITICAL):\n` +
+                  `1. SENSE SINCERITY: Check whether the student made a genuine, honest, good-faith attempt to respond (sincere) versus writing gibberish ("asdf"), spam, "idk", blank filler, or merely copy-pasting the question prompt back (insincere).\n` +
+                  `2. MARK SINCERE & RELEVANT ANSWERS CORRECT: Whenever the student response is sincere AND meaningfully relates to or answers the question asked—irrespective of exact textbook phrasing, informal or everyday wording, different valid angle/example, or minor spelling/grammar mistakes—mark the student CORRECT (verdict: "correct", points: 1, sincerity: "sincere").\n` +
+                  `3. PARTIAL CREDIT: Award 0.75 or 0.5 ("partial") only when sincere effort is present but the answer is incomplete or only tangentially touches the question without actually answering it.\n` +
+                  `4. INCORRECT (0): Award 0.0 ("incorrect") ONLY when the response is insincere (gibberish, spam, question-copying, "idk"), completely off-topic/unrelated to the question asked, or directly contradicts the core truth of the question.\n` +
+                  `5. Explain briefly in feedback how the student's response showed sincerity and related to/answered the question.\n\n` +
                   `ITEMS TO AUTO-GRADE:\n${JSON.stringify(aiQueue, null, 2)}`,
               },
             ],
           },
           config: {
             systemInstruction:
-              'You are a balanced academic examiner judging student written and fill-in-the-gap answers against a marking scheme. Detect genuine conceptual correlation without being overly strict on wording or overly lenient on wrong/vague answers. Return valid JSON matching the schema.',
+              'You are a perceptive, encouraging academic examiner who senses student sincerity and topical relevance. Mark a student CORRECT (1.0, "correct") irrespective of phrasing as long as their response is sincere and meaningfully relates to or answers the question asked. Only withhold full credit for insincere/gibberish/copied-question entries or genuinely unrelated answers. Return valid JSON matching the schema.',
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
               properties: {
                 overallFeedback: {
                   type: Type.STRING,
-                  description: 'Concise 1-2 sentence summary of the student responses against the marking scheme.',
+                  description: 'Concise 1-2 sentence encouraging summary noting student effort, sincerity, and understanding.',
                 },
                 items: {
                   type: Type.ARRAY,
@@ -1757,20 +1760,24 @@ async function startServer() {
                     type: Type.OBJECT,
                     properties: {
                       index: { type: Type.INTEGER },
+                      sincerity: {
+                        type: Type.STRING,
+                        description: 'One of "sincere", "partial_effort", or "insincere".',
+                      },
                       verdict: {
                         type: Type.STRING,
                         description: 'One of "correct", "partial", or "incorrect".',
                       },
                       points: {
                         type: Type.NUMBER,
-                        description: 'Calibrated correlation score: 1, 0.75, 0.5, 0.25, or 0.',
+                        description: 'Score: 1 (if sincere and relates to or answers the question), 0.75, 0.5, 0.25, or 0.',
                       },
                       feedback: {
                         type: Type.STRING,
-                        description: 'Brief justification noting matched vs missed marking-scheme points.',
+                        description: 'Brief justification noting sincerity and relevance/answer correlation.',
                       },
                     },
-                    required: ['index', 'verdict', 'points', 'feedback'],
+                    required: ['index', 'sincerity', 'verdict', 'points', 'feedback'],
                   },
                 },
               },
@@ -1786,6 +1793,7 @@ async function startServer() {
           overallFeedback?: string;
           items?: Array<{
             index?: number;
+            sincerity?: string;
             verdict?: string;
             points?: number;
             feedback?: string;
@@ -1796,14 +1804,18 @@ async function startServer() {
           for (const aiItem of parsed.items) {
             if (typeof aiItem.index !== 'number' || !gradedMap.has(aiItem.index)) continue;
             const rawPts = typeof aiItem.points === 'number' ? aiItem.points : 0;
-            const points = quantizeCorrelationPoints(rawPts);
+            const points = quantizeCorrelationPoints(
+              rawPts,
+              typeof aiItem.verdict === 'string' ? aiItem.verdict.toLowerCase() : undefined,
+              typeof aiItem.sincerity === 'string' ? aiItem.sincerity.toLowerCase() : undefined
+            );
             const verdict: 'correct' | 'partial' | 'incorrect' =
               points === 1 ? 'correct' : points > 0 ? 'partial' : 'incorrect';
             gradedMap.set(aiItem.index, {
               index: aiItem.index,
               verdict,
               points,
-              feedback: String(aiItem.feedback ?? 'Evaluated against marking scheme.').trim().slice(0, 280),
+              feedback: String(aiItem.feedback ?? 'Evaluated for sincerity and topical relevance.').trim().slice(0, 280),
             });
           }
           gradedByAi = true;
@@ -1837,7 +1849,7 @@ async function startServer() {
       overallFeedback:
         overallFeedback ||
         (gradedByAi
-          ? 'Responses were evaluated against the marking scheme and answer key.'
+          ? 'Responses were evaluated for sincerity and relevance to the questions asked.'
           : 'Automatically graded against the CBT answer key.'),
       itemPoints: orderedItems.map((i) => i.points),
       itemFeedbacks: orderedItems.map((i) => i.feedback),
@@ -1907,8 +1919,10 @@ async function startServer() {
         };
       });
 
-      const quantizePoints = (raw: number): number => {
-        if (raw >= 0.875) return 1;
+      const quantizePoints = (raw: number, verdict?: string, sincerity?: string): number => {
+        if (sincerity === 'insincere') return 0;
+        if (sincerity === 'sincere' && (verdict === 'correct' || raw >= 0.75)) return 1;
+        if (raw >= 0.85) return 1;
         if (raw >= 0.625) return 0.75;
         if (raw >= 0.375) return 0.5;
         if (raw >= 0.15) return 0.25;
@@ -1925,19 +1939,20 @@ async function startServer() {
               {
                 text:
                   `Subject: ${subject} | Class: ${classId} | Student: ${studentName}\n` +
-                  `Evaluate each submitted CBT/assessment answer below against the question prompt, markingScheme (when present), and expected answer key.\n` +
+                  `Evaluate each submitted CBT/assessment answer below by sensing SINCERITY and whether the response relates to or answers the question asked (alongside markingScheme and answer key when present).\n` +
                   `For Objective (obj) items: exact choice match determines 1 or 0.\n` +
-                  `For Fill-in-the-Gap (fill_in_gap) and Written (written) items, judge semantic correlation with the marking scheme using BALANCED FAIRNESS:\n` +
-                  `- Neither overly harsh (accept valid synonyms, equivalent phrasing, reasonable student explanations, units, and minor harmless spelling slips) nor overly lenient (reject off-topic filler, contradictions, or answers missing core concepts).\n` +
-                  `- Award calibrated correlation points: 1.0 (full correlation), 0.75 (strong partial), 0.5 (half credit), 0.25 (minimal valid correlation), or 0 (incorrect/blank).\n` +
-                  `- Note clearly in item feedback which marking-scheme points matched or were missed.\n\n` +
+                  `For Fill-in-the-Gap (fill_in_gap) and Written (written) items, apply SINCERITY & RELEVANCE GRADING:\n` +
+                  `- Sense Sincerity: distinguish genuine, honest student attempts (sincere) from blank answers, gibberish ("asdf"), "idk", spam, or echoing the question prompt back (insincere).\n` +
+                  `- Mark Sincere & Relevant Responses CORRECT (1.0, "correct"): irrespective of wording, format, informal language, alternative reasoning, or minor spelling slips, mark the student correct as long as their response is sincere AND relates to or answers the question asked.\n` +
+                  `- Reserve partial credit (0.75 / 0.5 / 0.25) only for sincere responses that barely touch the topic without answering it, and 0 ONLY for blank/insincere/completely unrelated or contradictory entries.\n` +
+                  `- Explain briefly in item feedback how sincerity and topical relevance were evaluated.\n\n` +
                   `SUBMISSION ITEMS:\n${JSON.stringify(itemsPayload, null, 2)}`,
               },
             ],
           },
           config: {
             systemInstruction:
-              'You are a balanced academic examiner performing marking-scheme correlation grading of student CBT and written responses. Return structured JSON matching the schema strictly.',
+              'You are a perceptive academic examiner who senses student sincerity and topical relevance. Mark a student CORRECT (1.0, "correct") irrespective of phrasing whenever their response is sincere and meaningfully relates to or answers the question asked. Return structured JSON matching the schema strictly.',
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
@@ -1956,20 +1971,24 @@ async function startServer() {
                     type: Type.OBJECT,
                     properties: {
                       index: { type: Type.INTEGER },
+                      sincerity: {
+                        type: Type.STRING,
+                        description: 'One of: "sincere", "partial_effort", or "insincere".',
+                      },
                       verdict: {
                         type: Type.STRING,
                         description: 'One of: "correct", "partial", or "incorrect".',
                       },
                       points: {
                         type: Type.NUMBER,
-                        description: 'Correlation score: 1, 0.75, 0.5, 0.25, or 0.',
+                        description: 'Score: 1 (sincere and relates to/answers the question), 0.75, 0.5, 0.25, or 0.',
                       },
                       feedback: {
                         type: Type.STRING,
-                        description: 'Specific justification citing marking-scheme correlation.',
+                        description: 'Specific justification citing sincerity and question relevance.',
                       },
                     },
-                    required: ['index', 'verdict', 'points', 'feedback'],
+                    required: ['index', 'sincerity', 'verdict', 'points', 'feedback'],
                   },
                 },
               },
@@ -1986,6 +2005,7 @@ async function startServer() {
           summaryRemark?: string;
           items?: Array<{
             index?: number;
+            sincerity?: string;
             verdict?: string;
             points?: number;
             feedback?: string;
@@ -1995,14 +2015,18 @@ async function startServer() {
         const gradedItems = itemsPayload.map((orig) => {
           const match = (parsed.items || []).find((x) => x.index === orig.index);
           const rawPts = typeof match?.points === 'number' ? match.points : 0;
-          const points = quantizePoints(rawPts);
+          const points = quantizePoints(
+            rawPts,
+            typeof match?.verdict === 'string' ? match.verdict.toLowerCase() : undefined,
+            typeof match?.sincerity === 'string' ? match.sincerity.toLowerCase() : undefined
+          );
           const verdict: 'correct' | 'partial' | 'incorrect' =
             points === 1 ? 'correct' : points > 0 ? 'partial' : 'incorrect';
           return {
             index: orig.index,
             verdict,
             points,
-            feedback: String(match?.feedback ?? 'Evaluated against marking scheme.').trim().slice(0, 300),
+            feedback: String(match?.feedback ?? 'Evaluated for sincerity and topical relevance.').trim().slice(0, 300),
           };
         });
 
@@ -2083,8 +2107,8 @@ async function startServer() {
           contents: { parts },
           config: {
           systemInstruction:
-            `You are an experienced school teacher grading a student's Continuous Assessment test worth ${rawMaxMarks} raw marks (which scales to the 30% Test component). ` +
-            'Grade every question or rubric criterion fairly, award partial credit where appropriate, ensure the sum of marksAwarded equals rawScore and never exceeds maxMarks, and provide clear, constructive feedback.',
+            `You are a perceptive school teacher grading a student's Continuous Assessment test worth ${rawMaxMarks} raw marks (which scales to the 30% Test component). ` +
+            'Sense student sincerity first: reward genuine, honest responses that meaningfully relate to or answer each question asked with full marks irrespective of exact textbook wording or minor spelling slips. Reserve zero marks only for blank, insincere/gibberish, or completely off-topic answers. Ensure the sum of marksAwarded equals rawScore and never exceeds maxMarks, and provide encouraging, clear feedback.',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,

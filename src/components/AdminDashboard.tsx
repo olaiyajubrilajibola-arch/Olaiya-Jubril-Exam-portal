@@ -14,6 +14,7 @@ import {
 } from 'firebase/firestore';
 import {
   BookOpenCheck,
+  CalendarCheck2,
   Download,
   FileSpreadsheet,
   GraduationCap,
@@ -37,6 +38,7 @@ import {
   CurriculumRegion,
   Exam,
   ExamAttempt,
+  ExamSession,
   getAssessmentTypeLabel,
   RosterStudent,
   roundScore,
@@ -53,6 +55,7 @@ import {
   groupClassesByCurriculum,
   seedDefaultClasses,
 } from '../utils/schoolData';
+import { AttendancePanel } from './AttendancePanel';
 
 interface AdminDashboardProps {
   profile: UserProfile;
@@ -63,7 +66,7 @@ interface AdminDashboardProps {
   onSwitchWorkspace: (mode: 'admin' | 'teacher' | 'student') => void;
 }
 
-type AdminTab = 'overview' | 'classes' | 'users' | 'broadsheets' | 'account';
+type AdminTab = 'overview' | 'classes' | 'users' | 'broadsheets' | 'attendance' | 'account';
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   profile,
@@ -78,6 +81,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [teachers, setTeachers] = useState<UserProfile[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
   const [attempts, setAttempts] = useState<ExamAttempt[]>([]);
+  const [examSessions, setExamSessions] = useState<ExamSession[]>([]);
   const [broadsheets, setBroadsheets] = useState<BroadsheetEntry[]>([]);
   const [rosters, setRosters] = useState<RosterStudent[]>([]);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -158,6 +162,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       (err) => console.error('Failed to sync rosters:', err)
     );
 
+    const unsubSessions = onSnapshot(
+      query(
+        collection(db, 'examSessions'),
+        where('status', 'in', ['in_progress', 'submitted', 'closed_by_teacher'])
+      ),
+      (snap) =>
+        setExamSessions(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamSession, 'id'>) }))
+        ),
+      (err) => console.error('Failed to sync exam sessions:', err)
+    );
+
     return () => {
       unsubStudents();
       unsubTeachers();
@@ -165,6 +181,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       unsubAttempts();
       unsubBroadsheets();
       unsubRosters();
+      unsubSessions();
     };
   }, []);
 
@@ -461,6 +478,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             <button
               type="button"
+              onClick={() => setActiveTab('attendance')}
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'attendance'
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <CalendarCheck2 className="w-4 h-4 shrink-0" />
+              <span>Daily Attendance</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setActiveTab('account')}
               className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
                 activeTab === 'account'
@@ -555,6 +585,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               ['classes', 'Classes'],
               ['users', 'Users & Rosters'],
               ['broadsheets', 'Broadsheets'],
+              ['attendance', 'Attendance'],
               ['account', 'Credentials'],
             ] as Array<[AdminTab, string]>
           ).map(([tab, label]) => (
@@ -1171,6 +1202,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 )}
               </div>
             </div>
+          )}
+
+          {activeTab === 'attendance' && (
+            <AttendancePanel
+              profile={profile}
+              classList={classList}
+              selectedClassId={bsClassId}
+              onChangeClassId={setBsClassId}
+              rosters={rosters}
+              attempts={attempts}
+              examSessions={examSessions}
+            />
           )}
 
           {activeTab === 'account' && (

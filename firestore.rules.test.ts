@@ -151,4 +151,13 @@ export const dirtyDozenPayloads: DirtyDozenCase[] = [
     expectedResult: 'PERMISSION_DENIED',
     enforcingRule: 'examSessions update forbids students from modifying endsAtMs or reopening a closed_by_teacher session',
   },
+  {
+    id: 'DD-14',
+    collection: 'attendance/attd_2026-12-09_SS2_stu_ada',
+    operation: 'update',
+    actor: 'student',
+    payload: { status: 'PR', autoMarked: true },
+    expectedResult: 'PERMISSION_DENIED',
+    enforcingRule: 'attendance update forbids students from overriding teacher-marked AB/RE/LE statuses',
+  },
 ];

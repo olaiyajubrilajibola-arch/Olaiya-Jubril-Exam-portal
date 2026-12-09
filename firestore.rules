@@ -295,6 +295,26 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAttendance(data) {
+      return data.keys().hasAll(['date', 'classId', 'subject', 'studentKey', 'studentUid', 'studentName', 'status', 'topicTaught', 'notes', 'autoMarked', 'autoSource', 'markedBy', 'markedByName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['date', 'classId', 'subject', 'studentKey', 'studentUid', 'studentName', 'status', 'topicTaught', 'notes', 'autoMarked', 'autoSource', 'markedBy', 'markedByName', 'createdAt', 'updatedAt'])
+        && data.date is string && data.date.size() == 10 && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.classId is string && data.classId.size() >= 2 && data.classId.size() <= 32 && isValidId(data.classId)
+        && data.subject is string && data.subject.size() <= 80
+        && data.studentKey is string && isValidId(data.studentKey)
+        && data.studentUid is string && data.studentUid.size() <= 128
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 100
+        && data.status in ['PR', 'AB', 'RE', 'LE']
+        && data.topicTaught is string && data.topicTaught.size() <= 300
+        && data.notes is string && data.notes.size() <= 300
+        && data.autoMarked is bool
+        && data.autoSource is string && data.autoSource.size() <= 80
+        && data.markedBy is string && isValidId(data.markedBy)
+        && data.markedByName is string && data.markedByName.size() >= 1 && data.markedByName.size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection Match Blocks ---
 
     match /test/connection {
@@ -726,6 +746,57 @@ service cloud.firestore {
           )
         );
       allow delete: if isAdmin() && isValidId(entryId);
+    }
+
+    match /attendance/{recordId} {
+      allow get: if isValidId(recordId) && (
+        isAdmin()
+        || resource == null
+        || isValidId(resource.data.studentUid)
+        || isValidId(resource.data.markedBy)
+      );
+      allow list: if isAdmin()
+        || resource.data.status in ['PR', 'AB', 'RE', 'LE']
+        || (resource.data.studentUid is string && resource.data.studentUid > '');
+      allow create: if isValidId(recordId)
+        && isValidAttendance(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || isKnownTeacher(incoming().markedBy)
+          || (
+            isKnownStudent(incoming().studentUid)
+            && incoming().markedBy == incoming().studentUid
+            && incoming().status == 'PR'
+            && incoming().autoMarked == true
+          )
+        );
+      allow update: if isValidId(recordId)
+        && isValidAttendance(incoming())
+        && incoming().date == existing().date
+        && incoming().classId == existing().classId
+        && incoming().studentKey == existing().studentKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isKnownTeacher(incoming().markedBy)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'subject', 'topicTaught', 'notes', 'autoMarked', 'autoSource', 'markedBy', 'markedByName', 'studentUid', 'studentName', 'updatedAt'])
+          )
+          || (
+            isKnownStudent(incoming().studentUid)
+            && existing().studentUid == incoming().studentUid
+            && existing().autoMarked == true
+            && existing().status == 'PR'
+            && incoming().status == 'PR'
+            && incoming().autoMarked == true
+            && incoming().markedBy == existing().studentUid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['subject', 'topicTaught', 'autoSource', 'markedByName', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(recordId) && (isAdmin() || isKnownTeacher(existing().markedBy));
     }
   }
 }

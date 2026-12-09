@@ -1850,10 +1850,10 @@ export const TestScoreGradingPanel: React.FC<TestScoreGradingPanelProps> = ({
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-200">
           <div>
             <h2 className="font-display text-base font-bold text-slate-900">
-              02. Grading Workbench — Marking-Scheme Correlation &amp; Manual Review
+              02. Grading Workbench — Sincerity, Relevance &amp; Manual Review
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Manually or automatically grade Written, Fill-in-the-Gap &amp; Objective assessments (balanced against your marking scheme), or grade written 30% test scripts with AI.
+              Manually or automatically grade Written, Fill-in-the-Gap &amp; Objective assessments (sensing student sincerity and marking relevant answers correct irrespective of wording), or grade written 30% test scripts with AI.
             </p>
           </div>
 

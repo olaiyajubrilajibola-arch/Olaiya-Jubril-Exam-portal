@@ -18,6 +18,7 @@ import {
   AlertCircle,
   BookOpen,
   BookOpenCheck,
+  CalendarCheck2,
   Camera,
   CheckCircle2,
   ClipboardCheck,
@@ -64,6 +65,7 @@ import {
   UserProfile,
 } from '../types';
 import { ApiTokenGetter, apiFetchWithAuth, readApiJson } from '../utils/apiClient';
+import { tryClientStructuredParse } from '../utils/structuredQuestionParser';
 import {
   downloadBroadsheetCsv,
   ensureClassDocumentExists,
@@ -72,6 +74,7 @@ import {
   groupClassesByCurriculum,
   SAMPLE_QUESTION_SHEET,
 } from '../utils/schoolData';
+import { AttendancePanel } from './AttendancePanel';
 import { ExamDashboard } from './ExamDashboard';
 import {
   LinkedAcademicRecordRow,
@@ -86,7 +89,7 @@ interface TeacherDashboardProps {
   onSwitchToAdmin?: () => void;
 }
 
-type TeacherTab = 'exams' | 'monitor' | 'test_scores' | 'converter' | 'broadsheets';
+type TeacherTab = 'exams' | 'monitor' | 'test_scores' | 'converter' | 'broadsheets' | 'attendance';
 
 export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   profile,
@@ -450,6 +453,21 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       }>(response);
 
       if (!response.ok || !data.questions) {
+        if (source.text.trim() && !source.fileBase64) {
+          const clientParsed = tryClientStructuredParse(
+            source.text,
+            source.fileName,
+            questionMode
+          );
+          if (clientParsed && clientParsed.length > 0) {
+            setDraftQuestions(clientParsed);
+            setConvertError(null);
+            setConvertNotice(
+              `Converted ${clientParsed.length} structured question(s) into CBT format. Review below and click Publish or Save as Draft.`
+            );
+            return;
+          }
+        }
         setConvertNotice(null);
         setConvertError(data.error || 'Could not convert questions from the provided content.');
         return;
@@ -470,6 +488,21 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         `Converted ${data.questions.length} question(s) into CBT format.${passageMsg} Review below and click Publish or Save as Draft.`
       );
     } catch (err) {
+      if (source.text.trim() && !source.fileBase64) {
+        const clientParsed = tryClientStructuredParse(
+          source.text,
+          source.fileName,
+          questionMode
+        );
+        if (clientParsed && clientParsed.length > 0) {
+          setDraftQuestions(clientParsed);
+          setConvertError(null);
+          setConvertNotice(
+            `Converted ${clientParsed.length} structured question(s) into CBT format. Review below and click Publish or Save as Draft.`
+          );
+          return;
+        }
+      }
       setConvertNotice(null);
       setConvertError(err instanceof Error ? err.message : 'Network error during conversion.');
     } finally {
@@ -1393,6 +1426,19 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               <FileSpreadsheet className="w-4 h-4 shrink-0" />
               <span>Class Broadsheets</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('attendance')}
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'attendance'
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <CalendarCheck2 className="w-4 h-4 shrink-0" />
+              <span>Daily Attendance</span>
+            </button>
           </nav>
         </div>
 
@@ -1463,6 +1509,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               className="md:hidden px-3 py-2 text-xs font-medium bg-slate-100 text-slate-800 rounded-lg whitespace-nowrap shrink-0"
             >
               Broadsheets
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('attendance')}
+              className="md:hidden px-3 py-2 text-xs font-medium bg-slate-100 text-slate-800 rounded-lg whitespace-nowrap shrink-0"
+            >
+              Attendance
             </button>
           </div>
         </header>
@@ -2052,10 +2105,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 <div className="pt-4 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div>
                     <p className="text-sm font-semibold text-slate-900">
-                      Balanced Marking-Scheme AI Auto-Grading
+                      Sincerity &amp; Relevance AI Auto-Grading
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Automatically evaluates Objective, Fill-in-the-Gap, and Written responses by measuring fair conceptual correlation with your marking scheme (neither overly harsh nor too lenient).
+                      Automatically detects genuine student sincerity and marks answers correct whenever a sincere response relates to or answers the question asked—irrespective of exact phrasing or minor spelling slips.
                       {assessmentType === 'termly_exam'
                         ? ' Termly Exam scores record (/70) directly into class broadsheets.'
                         : ` ${getAssessmentTypeLabel(assessmentType)} scores are recorded cleanly without altering the 70-mark Termly Exam broadsheet column.`}
@@ -2637,6 +2690,18 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 </section>
               )}
             </div>
+          )}
+
+          {activeTab === 'attendance' && (
+            <AttendancePanel
+              profile={profile}
+              classList={classList}
+              selectedClassId={bsClassId}
+              onChangeClassId={setBsClassId}
+              rosters={rosters}
+              attempts={attempts}
+              examSessions={examSessions}
+            />
           )}
 
           {activeTab === 'broadsheets' && (
